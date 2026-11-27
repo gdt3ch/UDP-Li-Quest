@@ -287,6 +287,38 @@ class CombinedTests(unittest.TestCase):
         self.assertFalse((self.root / install.LEGACY).exists())
         self.assertTrue(install.ANDROID_CONFIG.exists(), "the legacy configuration is kept")
 
+    def test_ios_listener_off_shares_the_legacy_listener_and_is_remembered(self):
+        self.run_install("--legacy-config", str(self.source))
+        self.assertTrue(install.UNIT.exists())
+        with patch.object(install.subprocess, "run"):
+            with patch.object(install.sys, "argv", ["install-combined.py", "--ios-listener", "off"]):
+                install.main(combined=True)  # no hostname needed for the shared listener
+        self.assertFalse(install.UNIT.exists())
+        self.assertFalse(install.CONFIG.parent.exists())
+        self.assertTrue(install.ios_listener_marker().exists())
+        self.assertIn("udp dport 10000-65000 redirect to :36712", install.NFT_FILE.read_text())
+        self.assertNotIn(":8443", install.NFT_FILE.read_text())
+        self.assertTrue((self.root / f"{install.LEGACY}.d" / "10-litron-autorestart.conf").exists())
+        # A plain rerun keeps it removed.
+        self.run_install()
+        self.assertFalse(install.UNIT.exists())
+        with self.assertRaisesRegex(ValueError, "--ios-listener on"):
+            self.run_install("--ios-port-range", "50001-65000")
+        # Turning it back on restores the separate listener.
+        self.run_install("--ios-listener", "on")
+        self.assertTrue(install.UNIT.exists())
+        self.assertFalse(install.ios_listener_marker().exists())
+
+    def test_menu_shows_one_shared_listener_when_iphone_listener_is_absent(self):
+        def output(*args):
+            if args[:2] == ("systemctl", "show") and "LoadState" in args:
+                loaded = "loaded" if args[2] == "hysteria-server.service" else "not-found"
+                return f"LoadState={loaded}\nActiveState=active\nActiveEnterTimestampMonotonic=0"
+            return ""
+        with patch.object(menu, "output", output):
+            self.assertEqual(menu.active_listeners(), ["legacy"])
+            self.assertEqual(menu.display_name("legacy"), "Shared")
+
 
 if __name__ == "__main__":
     unittest.main()

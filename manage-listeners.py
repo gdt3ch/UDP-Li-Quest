@@ -182,6 +182,23 @@ def certificate_summary(unit):
     return None
 
 
+def installed(name):
+    return unit_properties(SERVICES[name][0], "LoadState").get("LoadState") == "loaded"
+
+
+def active_listeners():
+    """Installed listeners, in menu order. Falls back to all when systemd cannot be queried."""
+    names = [name for name in SERVICES if installed(name)]
+    return names or list(SERVICES)
+
+
+def display_name(name):
+    # With the separate iPhone listener removed, the legacy listener serves both apps.
+    if name == "legacy" and not installed("ios"):
+        return "Shared"
+    return LABELS[name]
+
+
 def port_range_summary(name):
     label = {"legacy": "android", "ios": "iphone"}[name]
     try:
@@ -226,13 +243,14 @@ def dashboard():
     print()
     print(rule("Listeners"))
     print(f"  {C.dim}{pad('', 4)}{pad('NAME', 10)}{pad('STATE', 13)}{pad('PORT', 12)}{pad('ONLINE', 9)}UPTIME{C.reset}")
-    for index, (name, (unit, path)) in enumerate(SERVICES.items(), 1):
+    for index, name in enumerate(active_listeners(), 1):
+        unit, path = SERVICES[name]
         props = unit_properties(unit, "LoadState", "ActiveState", "ActiveEnterTimestampMonotonic")
         port = listener_port(path)
         clients = online_clients(unit, props)
         up = since(props.get("ActiveEnterTimestampMonotonic", "0")) if props.get("ActiveState") == "active" else "—"
         online = "—" if clients is None else (f"{C.green}{clients}{C.reset}" if clients else f"{C.dim}0{C.reset}")
-        print(f"  {pad(key(index), 4)}{C.bold}{pad(LABELS[name], 10)}{C.reset}{pad(state_badge(name, props), 13)}"
+        print(f"  {pad(key(index), 4)}{C.bold}{pad(display_name(name), 10)}{C.reset}{pad(state_badge(name, props), 13)}"
               f"{pad(f'UDP {port}' if port else '—', 12)}{pad(online, 9)}{up}")
     print()
 
@@ -297,7 +315,7 @@ def journal_units(names):
 
 def show_logs(names, follow=False, lines=60):
     secrets_ = [s for name in names for s in secret_values(SERVICES[name][1])]
-    title = " + ".join(LABELS[n] for n in names)
+    title = " + ".join(display_name(n) for n in names)
     print(rule(f"{title} · {'live (Ctrl+C to return)' if follow else f'last {lines} lines'}"))
     command = ["journalctl", *journal_units(names), "-n", str(lines), "-o", "json", "--no-pager", "-q"]
     if follow:
@@ -399,7 +417,7 @@ def manage(name, action):
         clients = online_clients(unit, props)
         if clients is not None:
             rows.insert(4, ("Online", f"{clients} client{'s' if clients != 1 else ''}"))
-        print(rule(f"{LABELS[name]} listener"))
+        print(rule(f"{display_name(name)} listener"))
         for label, value in rows:
             print(f"  {C.dim}{pad(label, 14)}{C.reset}{value}")
         return
@@ -420,7 +438,7 @@ def manage(name, action):
         state = output('systemctl', 'show', unit, '-p', 'ActiveState', '--value')
         mark = f"{C.green}✔{C.reset}" if (state == "active") != (action == "stop") else f"{C.red}✖{C.reset}"
         note = " (held until start, restart or reboot)" if action == "stop" else ""
-        print(f"{mark} {LABELS[name]} listener {action}: {state}{note}")
+        print(f"{mark} {display_name(name)} listener {action}: {state}{note}")
         return
     if not INTERACTIVE and not (sys.stdin.isatty() and sys.stdout.isatty()):
         raise ValueError("Passwords are managed from the interactive menu: sudo litron-menu")
@@ -431,7 +449,7 @@ def manage(name, action):
     if auth.get("mode") not in ("password", "passwords") or not isinstance(passwords, list) or not all(isinstance(p, str) for p in passwords):
         raise ValueError("This listener does not use a local password list.")
     if action == "list passwords":
-        print(rule(f"{LABELS[name]} passwords"))
+        print(rule(f"{display_name(name)} passwords"))
         for index, password in enumerate(passwords, 1):
             print(f"  {key(index)} {C.bold}{password}{C.reset}")
         return
@@ -439,7 +457,7 @@ def manage(name, action):
         new_password = secrets.token_urlsafe(32)
         passwords.append(new_password)
         mutate_passwords(unit, path, original, config)
-        print(f"{C.green}✔{C.reset} New {LABELS[name]} password: {C.bold}{new_password}{C.reset}")
+        print(f"{C.green}✔{C.reset} New {display_name(name)} password: {C.bold}{new_password}{C.reset}")
     elif action == "revoke password":
         if len(passwords) < 2:
             raise ValueError("Add a replacement before revoking the last password.")
@@ -525,7 +543,7 @@ def main():
         return
     if args.action:
         if args.action in ("logs", "follow"):
-            show_logs([args.listener] if args.listener else list(SERVICES), follow=args.action == "follow")
+            show_logs([args.listener] if args.listener else active_listeners(), follow=args.action == "follow")
         elif args.listener:
             dispatch(args.listener, args.action)
         elif args.action == "status":
@@ -540,9 +558,14 @@ def main():
     while True:
         clear_screen()
         dashboard()
-        print(f"  {key(1)} Android listener      {key('l')} Live logs (both)")
-        print(f"  {key(2)} iPhone listener       {key('r')} Refresh")
-        print(f"  {pad('', 26)}{key(0)} Exit")
+        names = active_listeners()
+        extras = [f"{key('l')} Live logs" + (" (all)" if len(names) > 1 else ""), f"{key('r')} Refresh", f"{key(0)} Exit"]
+        left = [f"{key(i)} {display_name(n)} listener" + (" (Android + iPhone)" if display_name(n) == "Shared" else "")
+                for i, n in enumerate(names, 1)]
+        width = max(26, max(visible_len(x) for x in left) + 3)
+        for row in range(max(len(left), len(extras))):
+            cell = left[row] if row < len(left) else ""
+            print(f"  {pad(cell, width)}{extras[row] if row < len(extras) else ''}")
         if hint:
             print(f"\n  {C.dim}Tip: connect with  ssh -t root@<server> litron-menu  for a full-screen menu.{C.reset}")
             hint = False
@@ -551,10 +574,10 @@ def main():
             return
         if choice == "l":
             print()
-            show_logs(list(SERVICES), follow=True)
+            show_logs(active_listeners(), follow=True)
             pause()
             continue
-        name = {"1": "legacy", "2": "ios"}.get(choice)
+        name = dict(zip("123", names)).get(choice)
         if name:
             listener_menu(name)
 
@@ -564,7 +587,7 @@ def listener_menu(name):
     right = ("6", "7", "8")
     while True:
         clear_screen()
-        print(banner(f"{LABELS[name]} listener"))
+        print(banner(f"{display_name(name)} listener"))
         print()
         manage(name, "status")
         print()

@@ -468,6 +468,52 @@ WantedBy=timers.target
         checked("systemctl", "enable", "--now", f"{WATCHDOG}.timer")
 
 
+def ios_listener_marker():
+    # Records "--ios-listener off" so later reruns keep the separate iPhone listener removed.
+    return NFT_FILE.parent / "ios-listener-disabled"
+
+
+def remove_ios_listener():
+    """Remove the separate iPhone listener; the shared legacy listener serves iPhone builds 7+."""
+    subprocess.run(["systemctl", "disable", "--now", UNIT.name], capture_output=True)
+    UNIT.unlink(missing_ok=True)
+    directory = UNIT.parent / f"{UNIT.name}.d"
+    for name in ("10-litron-autorestart.conf", "20-litron-logging.conf"):
+        (directory / name).unlink(missing_ok=True)
+    with contextlib.suppress(OSError):
+        directory.rmdir()
+    shutil.rmtree(CONFIG.parent, ignore_errors=True)
+    (ACME_DIR / "renewal-hooks/deploy/litron-hysteria-ios").unlink(missing_ok=True)
+    checked("systemctl", "daemon-reload")
+    marker = ios_listener_marker()
+    marker.parent.mkdir(parents=True, exist_ok=True)
+    marker.write_text("# Managed by the Litron listener installer. Rerun with --ios-listener on to restore.\n")
+    done(f"Removed the separate iPhone listener ({UNIT.name}); iPhone builds 7+ use the shared listener.")
+
+
+def shared_only(args, original):
+    """--ios-listener off: one legacy listener and one port range serve both apps."""
+    legacy_port = listener_port_of(original)
+    if args.check:
+        if UNIT.exists():
+            print(f"Would remove the separate iPhone listener ({UNIT.name}).")
+        apply_legacy_obfs(args.obfs, True)
+        if legacy_port:
+            configure_port_range(args.port_range, legacy_port, 0, True, "off", shared=True)
+        return
+    with LOCK.open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        if UNIT.exists() or CONFIG.parent.exists() or not ios_listener_marker().exists():
+            remove_ios_listener()
+        install_autorestart([LEGACY], watchdog=True, ports={LEGACY: legacy_port} if legacy_port else None)
+        apply_legacy_obfs(args.obfs, False)
+        if legacy_port:
+            configure_port_range(args.port_range, legacy_port, 0, False, "off", shared=True)
+    print()
+    done(f"One listener ({LEGACY}, UDP {legacy_port}) serves Android and iPhone.")
+    done(f"Manage it: {BOLD}sudo {MENU}{RESET}")
+
+
 def listener_port_of(config):
     try:
         return int(config["listen"].rsplit(":", 1)[1])
@@ -524,7 +570,7 @@ def other_udp_listeners(first, last, allowed):
     return sorted(busy)
 
 
-def configure_port_range(spec, legacy_port, ios_port, check, ios_spec="off"):
+def configure_port_range(spec, legacy_port, ios_port, check, ios_spec="off", shared=False):
     """Install, update or remove the per-listener UDP port-range redirects."""
     unit_path = UNIT.parent / PORT_RANGE_UNIT
     ranges = []
@@ -565,7 +611,7 @@ def configure_port_range(spec, legacy_port, ios_port, check, ios_spec="off"):
             raise ValueError("Install nftables (the nft command) for the port-range redirect.")
         subprocess.run(["apt-get", "install", "-y", "nftables"], check=True)
         nft = shutil.which("nft") or "/usr/sbin/nft"
-    names = {"android": "Android", "iphone": "iPhone"}
+    names = {"android": "shared (Android + iPhone)" if shared else "Android", "iphone": "iPhone"}
     if check:
         for label, first, last, target in ranges:
             print(f"Would redirect UDP {first}-{last} to the {names[label]} listener on {target}.")
@@ -594,7 +640,8 @@ WantedBy=multi-user.target
         checked("systemctl", "enable", "--now", PORT_RANGE_UNIT)
     checked(nft, "list", "table", "inet", NFT_TABLE)
     for label, first, last, target in ranges:
-        done(f"{names[label]} clients may use any UDP port {first}-{last} (redirected to {target}).")
+        done(f"{names[label][0].upper() + names[label][1:]} clients may use any UDP port {first}-{last} "
+             f"(redirected to {target}).")
     return ranges
 
 
@@ -677,6 +724,7 @@ def uninstall(args):
                 directory.rmdir()
         shutil.rmtree(CONFIG.parent, ignore_errors=True)
         NFT_FILE.unlink(missing_ok=True)
+        ios_listener_marker().unlink(missing_ok=True)
         with contextlib.suppress(OSError):
             NFT_FILE.parent.rmdir()
         for hook in ("litron-hysteria-ios", "litron-hysteria-legacy"):
@@ -712,6 +760,9 @@ def main(combined=False):
                             help=f"UDP ports redirected to the Android listener (default {DEFAULT_PORT_RANGE}; 'off' disables)")
         parser.add_argument("--ios-port-range", default=DEFAULT_IOS_PORT_RANGE,
                             help=f"UDP ports redirected to the iPhone listener (default {DEFAULT_IOS_PORT_RANGE}; 'off' disables)")
+        parser.add_argument("--ios-listener", choices=("on", "off"),
+                            help="'off' removes the separate iPhone listener so both apps share the legacy one "
+                                 "(remembered for later runs; 'on' restores it)")
         parser.add_argument("--obfs", help="set the Android listener's obfs password ('none' removes it)")
         parser.add_argument("--uninstall", action="store_true", help="remove the iPhone listener and everything this installer added")
         parser.add_argument("--remove-legacy", action="store_true", help="with --uninstall, also remove an Android service this installer created")
@@ -724,11 +775,22 @@ def main(combined=False):
     if getattr(args, "remove_legacy", False):
         raise ValueError("--remove-legacy only applies with --uninstall.")
     port_range = parse_port_range(args.port_range) if combined else None
+    ios_off = False
     if combined:
         parse_port_range(args.ios_port_range)
+        ios_off = args.ios_listener == "off" or (args.ios_listener is None and ios_listener_marker().exists())
+        if ios_off and parse_port_range(args.ios_port_range):
+            raise ValueError("--ios-port-range needs the separate iPhone listener (--ios-listener on).")
     os.environ["LC_ALL"] = "C"
     if os.geteuid() != 0 or sys.platform != "linux":
         raise ValueError("Run this on the Linux server as root.")
+    if ios_off:
+        install_menu(args.check)
+        original, _ = prepare_legacy(args)
+        shared_only(args, original)
+        return
+    if combined and args.ios_listener == "on" and not args.check:
+        ios_listener_marker().unlink(missing_ok=True)
     android_range = port_range or ((10000, 65000) if not combined else None)
     if not (1024 <= args.port <= 65535) or android_range and android_range[0] <= args.port <= android_range[1]:
         raise ValueError("Choose an unprivileged iPhone port outside the Android redirection range (e.g. 8443).")
