@@ -1,0 +1,161 @@
+"""Regression coverage for adopting, restoring and managing legacy/iPhone listeners."""
+import contextlib
+import importlib.util
+import io
+import json
+import os
+from pathlib import Path
+import tempfile
+import unittest
+from unittest.mock import patch
+
+
+def module(name):
+    path = Path(__file__).with_name(name + ".py")
+    spec = importlib.util.spec_from_file_location(name, path)
+    result = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(result)
+    return result
+
+
+install = module("install-combined")
+menu = module("manage-listeners")
+
+
+class CombinedTests(unittest.TestCase):
+    def setUp(self):
+        self.stack = contextlib.ExitStack()
+        self.addCleanup(self.stack.close)
+        self.root = Path(self.stack.enter_context(tempfile.TemporaryDirectory()))
+        for key, name in {"CONFIG": "ios/config.json", "UNIT": "ios.service", "ANDROID_CONFIG": "legacy/config.json",
+                          "LOCK": "ios.lock", "MENU": "bin/litron-menu"}.items():
+            self.stack.enter_context(patch.object(install, key, self.root / name))
+        self.source = self.root / "backup.json"
+        self.source.write_text(json.dumps({"listen": ":36712", "cert": "chain", "key": "key", "auth":
+                                          {"mode": "passwords", "config": ["test-only"]}}))
+        self.chain = self.root / "chain"
+        self.key = self.root / "key"
+        self.chain.touch()
+        self.key.touch()
+        self.calls = []
+        self.stack.enter_context(patch.object(install.sys, "platform", "linux"))
+        self.stack.enter_context(patch.object(install.os, "geteuid", return_value=0))
+        self.stack.enter_context(patch.object(install, "ensure_binary"))
+        self.stack.enter_context(patch.object(install, "validate_certificate"))
+        self.stack.enter_context(patch.object(install, "open_firewall"))
+        self.stack.enter_context(patch.object(install, "checked", self.checked))
+        self.stack.enter_context(contextlib.redirect_stdout(io.StringIO()))
+
+    def checked(self, *args):
+        self.calls.append(args)
+        if "LoadState" in args:
+            return "loaded" if (self.root / install.LEGACY).is_file() else "not-found"
+        if "--version" in args:
+            return "systemd 252"
+        if "WorkingDirectory" in args:
+            return str(self.root.resolve())
+        if "MainPID" in args:
+            return "317"
+        if args[0] == "ss" and (("ss", "-H", "-lunp") == args[:3]):
+            return "pid=317,fd=4"
+        return ""
+
+    def run_install(self, *args):
+        argv = ["install-combined.py", "--hostname", "vpn.example.org", "--fullchain", str(self.chain),
+                "--key", str(self.key), *args]
+        with patch.object(install.sys, "argv", argv):
+            install.main(combined=True)
+
+    def test_restore_adopt_and_repeat(self):
+        self.run_install("--check", "--legacy-config", str(self.source))
+        self.assertFalse(install.MENU.exists())
+        self.run_install("--legacy-config", str(self.source))
+        files = (install.ANDROID_CONFIG, self.root / install.LEGACY, install.CONFIG, install.UNIT)
+        contents = [p.read_bytes() for p in files]
+        self.assertTrue(os.access(install.MENU, os.X_OK))
+        self.assertTrue(Path(json.loads(contents[0])["key"]).samefile(self.key))
+        self.run_install()
+        self.assertEqual([p.read_bytes() for p in files], contents)
+        self.assertNotIn(("systemctl", "restart", install.LEGACY), self.calls)
+
+    def test_bad_backup_does_not_create_legacy_unit(self):
+        self.key.unlink()
+        with self.assertRaisesRegex(ValueError, "Legacy key file is missing"):
+            self.run_install("--legacy-config", str(self.source))
+        self.assertFalse((self.root / install.LEGACY).exists())
+
+    def test_password_update_preserves_other_service_and_rolls_back(self):
+        original = self.source.read_bytes()
+        updated = json.loads(original)
+        updated["auth"]["config"].append("replacement")
+        with patch.object(menu, "output", return_value="active"), patch.object(menu.subprocess, "run") as restart:
+            with patch.object(menu, "socket_ready", side_effect=ValueError("bind failed")):
+                with self.assertRaisesRegex(ValueError, "bind failed"):
+                    menu.mutate_passwords(install.LEGACY, self.source, original, updated)
+            self.assertEqual(self.source.read_bytes(), original)
+            self.assertEqual(restart.call_count, 2)
+            self.assertTrue(all(c.args[0][-1] == install.LEGACY for c in restart.call_args_list))
+        with patch.object(menu, "output", return_value="inactive"), patch.object(menu.subprocess, "run") as restart:
+            menu.mutate_passwords(install.LEGACY, self.source, original, updated)
+            restart.assert_not_called()
+            self.assertEqual(json.loads(self.source.read_text()), updated)
+
+    def test_install_enables_autorestart_and_watchdog(self):
+        self.run_install("--legacy-config", str(self.source))
+        for unit in (install.LEGACY, install.UNIT.name):
+            dropin = self.root / f"{unit}.d" / "10-litron-autorestart.conf"
+            self.assertIn("Restart=always", dropin.read_text())
+            self.assertIn("StartLimitIntervalSec=0", dropin.read_text())
+        self.assertIn(f"ExecStart={install.MENU} watchdog",
+                      (self.root / f"{install.WATCHDOG}.service").read_text())
+        self.assertIn(("systemctl", "enable", "--now", f"{install.WATCHDOG}.timer"), self.calls)
+        reloads = self.calls.count(("systemctl", "daemon-reload"))
+        self.run_install()
+        self.assertEqual(self.calls.count(("systemctl", "daemon-reload")), reloads)
+
+    def watchdog_run(self, active, enabled="enabled", held=False, bound=True):
+        hold = self.root / "hold"
+        if held:
+            hold.mkdir(exist_ok=True)
+            (hold / "ios.stopped").touch()
+        config = self.root / "ios.json"
+        config.write_text('{"listen": ":8443"}')
+        def output(*args):
+            if "LoadState" in args:
+                return f"LoadState=loaded\nActiveState={active}\nUnitFileState={enabled}"
+            return ""
+        services = {"ios": ("litron-hysteria-ios.service", config)}
+        ready = None if bound else ValueError("unbound")
+        with patch.object(menu, "SERVICES", services), patch.object(menu, "HOLD_DIR", hold), \
+                patch.object(menu, "output", output), patch.object(menu, "socket_ready", side_effect=ready), \
+                patch.object(menu, "open", lambda *a: io.StringIO(), create=True), \
+                patch.object(menu.fcntl, "flock"), patch.object(menu.subprocess, "run") as run:
+            menu.watchdog()
+        return [c.args[0] for c in run.call_args_list]
+
+    def test_watchdog_restarts_down_or_unbound_listener(self):
+        restart = [["systemctl", "restart", "litron-hysteria-ios.service"]]
+        self.assertEqual(self.watchdog_run("inactive"), restart)
+        self.assertEqual(self.watchdog_run("failed"), restart)
+        self.assertEqual(self.watchdog_run("active", bound=False), restart)
+        self.assertEqual(self.watchdog_run("active"), [])
+        self.assertEqual(self.watchdog_run("activating"), [])
+        self.assertEqual(self.watchdog_run("inactive", enabled="disabled"), [])
+        self.assertEqual(self.watchdog_run("inactive", held=True), [])
+
+    def test_menu_stop_holds_and_start_releases(self):
+        hold = self.root / "hold"
+        config = self.root / "ios.json"
+        config.write_text('{"listen": ":8443"}')
+        services = {"ios": ("litron-hysteria-ios.service", config)}
+        with patch.object(menu, "SERVICES", services), patch.object(menu, "HOLD_DIR", hold), \
+                patch.object(menu, "output", return_value="active"), patch.object(menu, "socket_ready"), \
+                patch.object(menu.subprocess, "run"):
+            menu.manage("ios", "stop")
+            self.assertTrue((hold / "ios.stopped").exists())
+            menu.manage("ios", "start")
+            self.assertFalse((hold / "ios.stopped").exists())
+
+
+if __name__ == "__main__":
+    unittest.main()

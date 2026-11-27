@@ -5,6 +5,49 @@
 
 **UDP Li-Quest** is a powerful and easy-to-use installer and manager for the Hysteria-based UDP server. This project is designed to simplify the setup and administration of a secure and high-performance UDP tunnel, ideal for gaming, streaming, and other latency-sensitive applications.
 
+## Install and manage both listeners
+
+Copy `install-combined.py` and `manage-listeners.py` together to the VPS. On your existing UDP Li-Quest server, run:
+
+```bash
+sudo python3 install-combined.py
+sudo litron-menu
+```
+
+The installer detects the legacy systemd unit, verifies its UDP socket and enables it at boot. It installs the independent iPhone listener and copies the management menu to `/usr/local/sbin/litron-menu`. The hostname, public certificate, firewall and unattended options are described below. If iPhone setup fails, the working legacy service stays available and the combined installer can be rerun.
+
+On a replacement VPS, restore the legacy certificate, key and any ACL or other referenced files to permanent locations. Pass `--legacy-config /path/to/saved/config.json`. This installs a legacy unit from the saved settings and, when needed, downloads the checksum-pinned Hysteria v1.3.5 executable for Linux amd64 or arm64. Restore any custom provider firewall or port-forwarding rules used by existing Android clients separately. Run `--check` for a read-only preflight.
+
+The menu provides per-service status, start, stop, restart, warning logs and password management. Adding or revoking a password restarts the selected listener if active, briefly interrupting its sessions. A failed restart restores the previous configuration. To see both statuses directly, run `sudo litron-menu status`. To restart only the iPhone listener, run `sudo litron-menu restart ios`.
+
+**Auto-restart.** Both listeners get a systemd drop-in (`Restart=always`, no start-rate limit), so a crash or any exit restarts them after 3 seconds. In combined mode, `litron-listeners-watchdog.timer` also checks every minute. It restarts an enabled listener that is stopped, failed or no longer bound to its UDP port, including after a manual `systemctl stop`. To keep a listener down on purpose, use `sudo litron-menu stop <legacy|ios>`. That hold lasts until `start`, `restart` or a reboot. `systemctl disable` also exempts a listener from the watchdog.
+
+## Add Litron iPhone support to an existing server
+
+On the Linux VPS running the Android service, point a DNS hostname you control at the server. Allow inbound TCP 80 for certificate issuance and renewals and UDP 8443 for the iPhone listener in the provider firewall. Any published AAAA record must also reach the server.
+
+From the modified checkout run:
+
+```bash
+sudo bash installer.sh --ios
+```
+
+Enter the hostname and contact email when prompted. The automatic issuance flow registers with Let's Encrypt, accepts its subscriber agreement and uses Certbot HTTP-01. The standalone Python installer also works directly (`sudo python3 install-ios.py`).
+
+For an unattended install, provide the two inputs up front:
+
+```bash
+sudo bash installer.sh --ios --hostname vpn.example.org --email admin@example.org
+```
+
+If an existing HTTP website listens on port 80, add `--webroot /path/to/its/document-root`; that website must serve the ACME challenge for your hostname. Alternatively, supply `--fullchain /absolute/path/to/fullchain.pem --key /absolute/path/to/privkey.pem` to use certificates managed elsewhere. Restart the iPhone service after renewing externally managed certificates.
+
+The installer installs Certbot with apt when needed, requests or reuses the named certificate, enables the Certbot renewal timer, and installs a renewal hook to restart the iPhone service. It opens the required ports in active UFW or firewalld, creates a separate random password and enables the systemd service at boot. Repeating the same command reuses an existing matching installation and password. A successful run verifies local UDP socket ownership. Use `--check` for a read-only preflight. The installer requires Linux with Python 3.8+, systemd 247+, OpenSSL, ss, and the existing Hysteria v1 binary.
+
+The default is **8443/UDP**. The upstream Android installer redirects **10000–65000/UDP**, including 18443. For hosting-provider firewalls or custom nftables rules, allow the required ports through your existing management system.
+
+In Litron Admin, open the iPhone Hysteria v1 profile and set its UDP host and port to the values printed at completion. The installer prints a command to retrieve the generated password privately. Publish the profile and connect from the iPhone. For service logs use `sudo journalctl -u litron-hysteria-ios`.
+
 ## ✨ Features
 
 -   **🚀 Automated Installer:** A single command to set up the entire server environment.

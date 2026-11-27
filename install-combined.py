@@ -1,0 +1,523 @@
+#!/usr/bin/env python3
+"""Install a second Hysteria v1 listener alongside an existing UDP Li-Quest service."""
+import argparse
+import hashlib
+import platform
+import tempfile
+import urllib.request
+import fcntl
+import json
+import os
+from pathlib import Path
+import re
+import secrets
+import shutil
+import subprocess
+import sys
+import time
+
+BINARY = Path("/usr/local/bin/hysteria")
+CONFIG = Path("/etc/litron-hysteria-ios/config.json")
+UNIT = Path("/etc/systemd/system/litron-hysteria-ios.service")
+ANDROID_CONFIG = Path("/etc/hysteria/config.json")
+ACME_DIR = Path("/etc/letsencrypt")
+LOCK = Path("/run/lock/litron-hysteria-ios.lock")
+
+
+def checked(*args):
+    return subprocess.check_output(args, text=True, stderr=subprocess.STDOUT).strip()
+
+
+def validate_certificate(host, chain, key):
+    # verify reads the leaf first and uses the rest of the PEM bundle as intermediates.
+    names = checked("openssl", "x509", "-in", chain, "-noout", "-ext", "subjectAltName")
+    if "DNS:" not in names:
+        raise ValueError("The leaf certificate must contain a DNS Subject Alternative Name.")
+    checked("openssl", "verify", "-purpose", "sslserver", "-verify_hostname", host,
+            "-untrusted", chain, chain)
+    cert_public_key = checked("openssl", "x509", "-in", chain, "-pubkey", "-noout")
+    key_public_key = checked("openssl", "pkey", "-in", key, "-passin", "pass:", "-pubout")
+    if cert_public_key != key_public_key:
+        raise ValueError("The private key does not match the certificate.")
+
+
+def make_config(original, port, password):
+    # Retain the operator's ACL, resolver, outbound proxy and binding settings.
+    config = dict(original)
+    for field in ("acme", "obfs", "alpn", "prometheus_listen"):
+        config.pop(field, None)
+    config.update(listen=f":{port}", protocol="udp", disable_udp=False,
+                  cert="fullchain.pem", key="privkey.pem",
+                  auth={"mode": "passwords", "config": [password]})
+    return config
+
+
+def service_text(chain, key, original_dir):
+    # Credential files are copied by systemd at start, including renewed certificates.
+    return f"""[Unit]
+Description=Litron iPhone Hysteria v1 listener
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+DynamicUser=yes
+WorkingDirectory={original_dir}
+LoadCredential=config.json:{CONFIG}
+LoadCredential=fullchain.pem:{chain}
+LoadCredential=privkey.pem:{key}
+ExecStart={BINARY} --log-level warn -c %d/config.json server
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+
+[Install]
+WantedBy=multi-user.target
+"""
+
+
+def open_firewall(port, protocol):
+    rule = f"{port}/{protocol}"
+    if shutil.which("ufw") and "Status: active" in checked("ufw", "status"):
+        checked("ufw", "allow", rule)
+        print(f"UFW allows {rule}.")
+    elif shutil.which("firewall-cmd") and subprocess.run(
+        ["firewall-cmd", "--state"], capture_output=True
+    ).returncode == 0:
+        # Follow the interface that actually carries the default IPv4 route.
+        route = checked("ip", "-4", "route", "get", "1.1.1.1").split()
+        interface = route[route.index("dev") + 1]
+        zone = subprocess.run(["firewall-cmd", "--get-zone-of-interface", interface],
+                              text=True, capture_output=True)
+        name = zone.stdout.strip()
+        if zone.returncode or name in ("", "no zone"):
+            name = checked("firewall-cmd", "--get-default-zone")
+        for permanent in ([], ["--permanent"]):
+            checked("firewall-cmd", "--zone", name, *permanent, "--add-port", rule)
+        print(f"firewalld zone {name} allows {rule}.")
+    else:
+        print(f"No active UFW or firewalld detected. Check any custom rules for {rule}.")
+
+
+def configure_acme(args, lineage):
+    if not shutil.which("certbot"):
+        if not shutil.which("apt-get"):
+            raise ValueError("Install Certbot or provide --fullchain and --key.")
+        subprocess.run(["apt-get", "update"], check=True)
+        subprocess.run(["apt-get", "install", "-y", "certbot"], check=True)
+    if not (lineage / "fullchain.pem").exists():
+        if args.webroot:
+            if not args.webroot.is_dir():
+                raise ValueError("--webroot must name the existing site's HTTP document root.")
+            challenge = ["--webroot", "-w", str(args.webroot)]
+        else:
+            if checked("ss", "-H", "-ltn", "sport = :80"):
+                raise ValueError("TCP 80 is occupied. Use --webroot PATH for an HTTP site or supply an existing certificate.")
+            challenge = ["--standalone"]
+        email = args.email
+        if not email and sys.stdin.isatty():
+            email = input("Email for Let's Encrypt registration: ").strip()
+        if not email or "@" not in email:
+            raise ValueError("Provide --email for Let's Encrypt registration.")
+        open_firewall(80, "tcp")
+        subprocess.run(["certbot", "certonly", *challenge, "--non-interactive", "--agree-tos",
+                        "--email", email, "--cert-name", args.hostname, "-d", args.hostname], check=True)
+    # Debian's packaged timer or the equivalent snap timer runs certbot renew.
+    timers = checked("systemctl", "list-unit-files", "--type=timer", "--no-legend")
+    for timer in ("certbot.timer", "snap.certbot.renew.timer"):
+        if any(line.split()[0] == timer for line in timers.splitlines() if line.split()):
+            checked("systemctl", "enable", "--now", timer)
+            break
+    else:
+        raise ValueError("No supported Certbot renewal timer found. Install the Certbot systemd timer and rerun.")
+    hook = ACME_DIR / "renewal-hooks/deploy/litron-hysteria-ios"
+    hook.parent.mkdir(parents=True, exist_ok=True)
+    content = ("#!/bin/sh\n" + f'[ "$RENEWED_LINEAGE" = "{lineage}" ] || exit 0\n'
+               + f"systemctl try-restart {UNIT.name}\n")
+    if hook.exists() and hook.read_text() != content:
+        raise ValueError(f"An existing renewal hook differs: {hook}")
+    if not hook.exists():
+        with hook.open("x") as stream:
+            stream.write(content)
+    hook.chmod(0o755)
+    if getattr(args, "legacy_config", None) or checked("systemctl", "show", LEGACY, "-p", "LoadState", "--value") == "loaded":
+        legacy_hook = ACME_DIR / "renewal-hooks/deploy/litron-hysteria-legacy"
+        legacy_content = ("#!/bin/sh\n" + f'[ "$RENEWED_LINEAGE" = "{lineage}" ] || exit 0\n'
+                          + f"systemctl try-restart {LEGACY}\n")
+        if legacy_hook.exists() and legacy_hook.read_text() != legacy_content:
+            raise ValueError(f"An existing renewal hook differs: {legacy_hook}")
+        if not legacy_hook.exists():
+            with legacy_hook.open("x") as stream:
+                stream.write(legacy_content)
+        legacy_hook.chmod(0o755)
+
+
+def owns_socket(port, unit=None):
+    pid = checked("systemctl", "show", unit or UNIT.name, "-p", "MainPID", "--value")
+    return pid.isdigit() and pid != "0" and f"pid={pid}," in checked("ss", "-H", "-lunp", f"sport = :{port}")
+
+
+def wait_for_socket(port, unit=None):
+    for _ in range(30):
+        if owns_socket(port, unit):
+            return
+        time.sleep(0.25)
+    raise ValueError(f"The service did not bind UDP {port}. Check journalctl -u {unit or UNIT.name}")
+
+
+LEGACY = "hysteria-server.service"
+MENU = Path("/usr/local/sbin/litron-menu")
+DIGEST = {
+    "amd64": "41dc8bc3fff6fc1f031666eb294f10b481b80b66229d7c6aca88398d0fba839d",
+    "arm64": "702cd2f3f7bb1d00d463ece4547b6a80de85aa4f6fa8fd1dc7ebd87eb0e2c7b9",
+}
+
+
+def ensure_binary(check):
+    if BINARY.exists():
+        if not re.search(r"\bv?1\.\d+\.\d+", checked(BINARY, "--version")):
+            raise ValueError("Existing Hysteria executable is not v1.")
+        return
+    arch = {"x86_64": "amd64", "aarch64": "arm64"}.get(platform.machine())
+    if not arch:
+        raise ValueError("Install a Hysteria v1 binary for this architecture first.")
+    if check:
+        print(f"Would install pinned Hysteria v1.3.5 for {arch}.")
+        return
+    BINARY.parent.mkdir(parents=True, exist_ok=True)
+    url = f"https://github.com/apernet/hysteria/releases/download/v1.3.5/hysteria-linux-{arch}"
+    with tempfile.NamedTemporaryFile(dir=BINARY.parent) as tmp:
+        digest = hashlib.sha256()
+        with urllib.request.urlopen(url, timeout=60) as response:
+            for chunk in iter(lambda: response.read(1024*1024), b""):
+                tmp.write(chunk)
+                digest.update(chunk)
+        if digest.hexdigest() != DIGEST[arch]:
+            raise ValueError("Downloaded Hysteria binary failed its pinned checksum.")
+        tmp.flush()
+        os.fchmod(tmp.fileno(), 0o755)
+        os.link(tmp.name, BINARY)
+
+
+def prepare_legacy(args):
+    unit_path = UNIT.parent / LEGACY
+    try:
+        state = checked("systemctl", "show", LEGACY, "-p", "LoadState", "--value")
+    except subprocess.CalledProcessError as error:
+        if error.output.strip() != "not-found":
+            raise
+        state = "not-found"
+    if state == "loaded":
+        if args.legacy_config:
+            raise ValueError("Legacy service already installed. Omit --legacy-config to adopt it.")
+        original = json.loads(ANDROID_CONFIG.read_text())
+        if int(original["listen"].rsplit(":", 1)[1]) == args.port:
+            raise ValueError("The iPhone port conflicts with the legacy listener.")
+        working_dir = checked("systemctl", "show", LEGACY, "-p", "WorkingDirectory", "--value") or "/"
+        ensure_binary(args.check)
+        if not args.check:
+            checked("systemctl", "enable", "--now", LEGACY)
+            wait_for_socket(int(original["listen"].rsplit(":", 1)[1]), LEGACY)
+        print("Adopting the existing legacy service.")
+        return original, working_dir
+    if state != "not-found" or unit_path.exists() or unit_path.is_symlink():
+        raise ValueError(f"Inspect {LEGACY} before continuing (LoadState={state}).")
+    source = args.legacy_config or ANDROID_CONFIG
+    if not source.is_file():
+        raise ValueError("Fresh host: supply --legacy-config /path/to/saved/config.json and its certificate/key files.")
+    if ANDROID_CONFIG.exists() and source.resolve() != ANDROID_CONFIG.resolve():
+        raise ValueError("An existing legacy configuration already occupies the install path.")
+    original = json.loads(source.read_text())
+    # When moving a JSON file preserve relative resource references.
+    for key in ("cert", "key", "acl", "mmdb"):
+        if key in ("cert", "key") and not original.get(key):
+            raise ValueError("Legacy restore requires its original TLS certificate and private key.")
+        if original.get(key):
+            resource = (source.parent.resolve() / original[key])
+            if not resource.is_file():
+                raise ValueError(f"Legacy {key} file is missing: {resource}")
+            original[key] = str(resource)
+    listen = original.get("listen", "")
+    try:
+        port = int(listen.rsplit(":", 1)[1])
+    except (AttributeError, IndexError, ValueError):
+        raise ValueError("Legacy config requires a listen address and UDP port.") from None
+    if not 1 <= port <= 65535 or port == args.port:
+        raise ValueError("Legacy and iPhone listeners require different valid UDP ports.")
+    if checked("ss", "-H", "-lun", f"sport = :{port}"):
+        raise ValueError(f"Legacy port {port} is already occupied.")
+    wd = source.parent.resolve()
+    if not re.fullmatch(r"/[A-Za-z0-9_./-]*", str(wd)):
+        raise ValueError("Use a legacy configuration directory without whitespace or systemd specifiers.")
+    ensure_binary(args.check)
+    if args.check:
+        print(f"Would restore {LEGACY} on UDP {port}.")
+        return original, str(wd)
+    ANDROID_CONFIG.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    created_config = False
+    created_unit = False
+    try:
+        if not ANDROID_CONFIG.exists():
+            with ANDROID_CONFIG.open("x") as out:
+                created_config = True
+                os.fchmod(out.fileno(), 0o600)
+                json.dump(original, out, indent=2)
+        with unit_path.open("x") as out:
+            created_unit = True
+            out.write(f"""[Unit]
+Description=Litron legacy Hysteria v1
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+WorkingDirectory={wd}
+ExecStart={BINARY} --log-level warn -c {ANDROID_CONFIG} server
+NoNewPrivileges=yes
+ProtectSystem=strict
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
+""")
+        checked("systemctl", "daemon-reload")
+        checked("systemctl", "start", LEGACY)
+        wait_for_socket(port, LEGACY)
+        checked("systemctl", "enable", LEGACY)
+        open_firewall(port, "udp")
+    except BaseException:
+        if created_unit:
+            subprocess.run(["systemctl", "disable", "--now", LEGACY], capture_output=True)
+            unit_path.unlink(missing_ok=True)
+            subprocess.run(["systemctl", "daemon-reload"], capture_output=True)
+        if created_config:
+            ANDROID_CONFIG.unlink(missing_ok=True)
+        raise
+    print(f"Restored {LEGACY} on UDP {port}.")
+    return original, str(wd)
+
+
+def install_menu(check):
+    source = Path(__file__).resolve().with_name("manage-listeners.py")
+    contents = source.read_bytes()
+    if MENU.is_symlink() or (MENU.exists() and not MENU.read_bytes().startswith(MENU_MARKER)):
+        raise ValueError(f"An unrelated file already occupies {MENU}.")
+    if not contents.startswith(MENU_MARKER):
+        raise ValueError("Missing or invalid companion management script.")
+    if not check:
+        MENU.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.NamedTemporaryFile(dir=MENU.parent, delete=False) as tmp:
+            try:
+                tmp.write(contents)
+                tmp.flush()
+                os.fchmod(tmp.fileno(), 0o755)
+                os.replace(tmp.name, MENU)
+            finally:
+                Path(tmp.name).unlink(missing_ok=True)
+
+
+AUTORESTART = """# Managed by the Litron listener installer.
+[Unit]
+# Never stop retrying after repeated crashes.
+StartLimitIntervalSec=0
+
+[Service]
+Restart=always
+RestartSec=3
+"""
+WATCHDOG = "litron-listeners-watchdog"
+
+
+def write_managed(path, content):
+    # Rewrite only files owned by this installer, and report whether anything changed.
+    if path.is_symlink():
+        raise ValueError(f"Refusing to replace symbolic link {path}.")
+    if path.exists():
+        if path.read_text() == content:
+            return False
+        if not path.read_text().startswith("# Managed by the Litron listener installer."):
+            raise ValueError(f"An unrelated file already occupies {path}.")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile("w", dir=path.parent, delete=False) as tmp:
+        try:
+            tmp.write(content)
+            tmp.flush()
+            os.fchmod(tmp.fileno(), 0o644)
+            os.replace(tmp.name, path)
+        finally:
+            Path(tmp.name).unlink(missing_ok=True)
+    return True
+
+
+def install_autorestart(units, watchdog):
+    """Make systemd restart each listener whenever it exits, and optionally run a health watchdog."""
+    changed = False
+    for unit in units:
+        changed |= write_managed(UNIT.parent / f"{unit}.d" / "10-litron-autorestart.conf", AUTORESTART)
+    if watchdog:
+        changed |= write_managed(UNIT.parent / f"{WATCHDOG}.service", f"""# Managed by the Litron listener installer.
+[Unit]
+Description=Restart stopped or unbound Litron listeners
+
+[Service]
+Type=oneshot
+ExecStart={MENU} watchdog
+""")
+        changed |= write_managed(UNIT.parent / f"{WATCHDOG}.timer", f"""# Managed by the Litron listener installer.
+[Unit]
+Description=Check Litron listeners every minute
+
+[Timer]
+OnBootSec=2min
+OnUnitActiveSec=1min
+AccuracySec=10s
+
+[Install]
+WantedBy=timers.target
+""")
+    if changed:
+        checked("systemctl", "daemon-reload")
+    if watchdog:
+        checked("systemctl", "enable", "--now", f"{WATCHDOG}.timer")
+
+
+MENU_MARKER = b"#!/usr/bin/env python3\n# Litron dual-listener manager\n"
+
+
+def main(combined=False):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--hostname", help="DNS name on the public certificate")
+    parser.add_argument("--fullchain", type=Path, help="PEM leaf and intermediates")
+    parser.add_argument("--key", type=Path, help="PEM private key")
+    parser.add_argument("--port", type=int, default=8443)
+    parser.add_argument("--check", action="store_true", help="run preflight without installing")
+    parser.add_argument("--email", help="Let's Encrypt registration email for automatic issuance")
+    parser.add_argument("--webroot", type=Path, help="HTTP document root if a web server already owns TCP 80")
+    if combined:
+        parser.description = "Install or adopt the legacy service, add iPhone support and install the listener manager."
+        parser.add_argument("--legacy-config", type=Path, help="restore legacy service from this existing JSON on a fresh host")
+    args = parser.parse_args()
+    os.environ["LC_ALL"] = "C"
+    if os.geteuid() != 0 or sys.platform != "linux":
+        raise ValueError("Run this on the Linux server as root.")
+    if not (1024 <= args.port <= 65535) or 10000 <= args.port <= 65000:
+        raise ValueError("Choose an unprivileged port outside the upstream Android redirection range (e.g. 8443).")
+    if not args.hostname and sys.stdin.isatty():
+        args.hostname = input("iPhone VPN DNS hostname: ").strip()
+    if args.hostname:
+        args.hostname = args.hostname.lower()
+    if not args.hostname or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9.-]*", args.hostname):
+        raise ValueError("Supply the DNS hostname without a port or URL.")
+    if bool(args.fullchain) != bool(args.key):
+        raise ValueError("Provide both certificate paths or omit both for automatic setup.")
+    auto = args.fullchain is None
+    lineage = ACME_DIR / "live" / args.hostname
+    if auto:
+        args.fullchain, args.key = lineage / "fullchain.pem", lineage / "privkey.pem"
+    for path in (args.fullchain, args.key):
+        if not path.is_absolute() or not re.fullmatch(r"/[A-Za-z0-9_./-]+", str(path)):
+            raise ValueError("Supply absolute certificate paths without whitespace or systemd specifiers.")
+    version = checked("systemctl", "--version").splitlines()[0].split()[1]
+    if int(version) < 247:
+        raise ValueError("This service uses systemd credentials and requires systemd 247 or later.")
+    if combined:
+        install_menu(args.check)
+        original, original_dir = prepare_legacy(args)
+        # DynamicUser cannot traverse /root, even when the legacy root service can.
+        # A fresh configuration with no relative resources can run from /.
+        if original_dir == "/root" or original_dir.startswith("/root/"):
+            relative_resources = [name for name in ("acl", "mmdb")
+                                  if original.get(name) and not Path(original[name]).is_absolute()]
+            if relative_resources:
+                raise ValueError("Move relative legacy resources outside /root before installing the iPhone service.")
+            original_dir = "/"
+    else:
+        if not re.search(r"\bv?1\.\d+\.\d+", checked(BINARY, "--version")):
+            raise ValueError("Expected the installed Hysteria v1 executable.")
+        original = json.loads(ANDROID_CONFIG.read_text())
+        original_dir = checked("systemctl", "show", "hysteria-server.service", "-p", "WorkingDirectory", "--value") or "/"
+    if not re.fullmatch(r"/[A-Za-z0-9_./-]*", original_dir):
+        raise ValueError("Unsupported Android WorkingDirectory; inspect the service before installing.")
+    config = make_config(original, args.port, secrets.token_urlsafe(32))
+    # Hysteria resolves relative paths from its working directory. Preserve that
+    # directory for Android ACLs and use systemd's absolute credential paths for TLS.
+    credential_dir = "/run/credentials/" + UNIT.name
+    config.update(cert=f"{credential_dir}/fullchain.pem", key=f"{credential_dir}/privkey.pem")
+    def install_locked():
+        existing = CONFIG.is_file() and UNIT.is_file()
+        if existing:
+            if UNIT.read_text() != service_text(args.fullchain, args.key, original_dir) or json.loads(CONFIG.read_text()).get("listen") != config["listen"]:
+                raise ValueError("Installed configuration differs; refusing to overwrite it.")
+        elif CONFIG.parent.exists() or UNIT.exists() or UNIT.is_symlink():
+            raise ValueError("Partial or unrelated configuration exists. Inspect it before installing.")
+        if checked("ss", "-H", "-lun", f"sport = :{args.port}") and not (existing and owns_socket(args.port)):
+            raise ValueError(f"UDP {args.port} already has another listener.")
+        if args.check:
+            if auto and not args.fullchain.exists():
+                print(f"Automatic setup will request a certificate for {args.hostname} via HTTP-01.")
+            else:
+                validate_certificate(args.hostname, args.fullchain, args.key)
+            print(f"Preflight passed for {args.hostname} on UDP {args.port}.")
+            return
+        if auto:
+            configure_acme(args, lineage)
+        validate_certificate(args.hostname, args.fullchain, args.key)
+        open_firewall(args.port, "udp")
+        if existing:
+            checked("systemctl", "enable", "--now", UNIT.name)
+            wait_for_socket(args.port)
+            return
+        CONFIG.parent.mkdir(mode=0o700)
+        unit_created = False
+        try:
+            with CONFIG.open("x") as output:
+                os.fchmod(output.fileno(), 0o600)
+                json.dump(config, output, indent=2)
+            with UNIT.open("x") as output:
+                unit_created = True
+                output.write(service_text(args.fullchain, args.key, original_dir))
+            UNIT.chmod(0o644)
+            checked("systemctl", "daemon-reload")
+            checked("systemctl", "start", UNIT.name)
+            # A Type=simple service can start successfully and then fail to bind.
+            wait_for_socket(args.port)
+            checked("systemctl", "enable", UNIT.name)
+        except BaseException:
+            if unit_created:
+                subprocess.run(["systemctl", "disable", "--now", UNIT.name], capture_output=True)
+                UNIT.unlink(missing_ok=True)
+                subprocess.run(["systemctl", "daemon-reload"], capture_output=True)
+            CONFIG.unlink(missing_ok=True)
+            CONFIG.parent.rmdir()
+            raise
+    if args.check:
+        install_locked()
+        return
+    with LOCK.open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        install_locked()
+        install_autorestart([LEGACY, UNIT.name] if combined else [UNIT.name], watchdog=combined)
+    print(f"Ready: {UNIT.name}. The hosting provider must allow inbound UDP {args.port}.")
+    print("Auto-restart: systemd restarts a listener whenever it exits."
+          + (f" {WATCHDOG}.timer also restarts stopped or unbound listeners every minute." if combined else ""))
+    if combined:
+        print(f"Manage either listener: sudo {MENU}")
+    print(f"Litron Admin: UDP host {args.hostname}, UDP port {args.port}.")
+    print("Read the generated UDP password privately on the server:")
+    print(f"""sudo python3 -c 'import json; print(json.load(open("{CONFIG}"))["auth"]["config"][0])'""")
+
+
+if __name__ == "__main__":
+    os.umask(0o022)
+    try:
+        if Path(sys.argv[0]).name == "install-ios.py" or os.geteuid() or sys.platform != "linux" or any(x in sys.argv for x in ("-h", "--help", "--check")):
+            main(Path(sys.argv[0]).name != "install-ios.py")
+        else:
+            with open("/run/lock/litron-listeners.lock", "a") as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX)
+                main(combined=True)
+    except (ValueError, OSError, subprocess.CalledProcessError) as error:
+        sys.exit(error.output.strip() if isinstance(error, subprocess.CalledProcessError) and error.output else str(error))
