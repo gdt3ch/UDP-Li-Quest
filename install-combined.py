@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Install a second Hysteria v1 listener alongside an existing UDP Li-Quest service."""
 import argparse
+import contextlib
 import hashlib
 import platform
 import tempfile
@@ -22,6 +23,11 @@ UNIT = Path("/etc/systemd/system/litron-hysteria-ios.service")
 ANDROID_CONFIG = Path("/etc/hysteria/config.json")
 ACME_DIR = Path("/etc/letsencrypt")
 LOCK = Path("/run/lock/litron-hysteria-ios.lock")
+# Android "UDP Custom" clients may dial any port in a range; nftables sends it to the legacy listener.
+PORT_RANGE_UNIT = "litron-udp-port-range.service"
+NFT_TABLE = "litron_udp"
+NFT_FILE = Path("/etc/litron/udp-port-range.nft")
+DEFAULT_PORT_RANGE = "10000-65000"
 
 
 def _style(code):
@@ -458,6 +464,212 @@ WantedBy=timers.target
         checked("systemctl", "enable", "--now", f"{WATCHDOG}.timer")
 
 
+def listener_port_of(config):
+    try:
+        return int(config["listen"].rsplit(":", 1)[1])
+    except (KeyError, IndexError, ValueError, AttributeError):
+        return None
+
+
+def parse_port_range(text):
+    """Return (first, last), or None for "off"."""
+    if text.strip().lower() in ("off", "none", "no"):
+        return None
+    match = re.fullmatch(r"(\d{4,5})[-:](\d{4,5})", text.strip())
+    if not match:
+        raise ValueError("Use --port-range FIRST-LAST (e.g. 10000-65000) or --port-range off.")
+    first, last = int(match[1]), int(match[2])
+    if not 1024 <= first < last <= 65535:
+        raise ValueError("The port range must be within 1024-65535 and FIRST must be below LAST.")
+    return first, last
+
+
+def port_range_rules(first, last, target):
+    return f"""# Managed by the Litron listener installer.
+# Android "UDP Custom" clients connect to any port in {first}-{last}; redirect them to the
+# legacy listener on {target}. Only new flows are redirected, so replies to the server's own
+# outbound UDP traffic are unaffected.
+table inet {NFT_TABLE}
+delete table inet {NFT_TABLE}
+table inet {NFT_TABLE} {{
+	chain prerouting {{
+		type nat hook prerouting priority dstnat; policy accept;
+		iifname != "lo" udp dport {first}-{last} redirect to :{target}
+	}}
+}}
+"""
+
+
+def other_udp_listeners(first, last, allowed):
+    """Ports in the range held by something other than Hysteria (which would become unreachable)."""
+    busy = set()
+    for line in checked("ss", "-H", "-lunp").splitlines():
+        fields = line.split()
+        if len(fields) < 4 or '"hysteria"' in line:
+            continue
+        try:
+            port = int(fields[3].rsplit(":", 1)[1])
+        except (IndexError, ValueError):
+            continue
+        if first <= port <= last and port not in allowed:
+            busy.add(port)
+    return sorted(busy)
+
+
+def configure_port_range(spec, legacy_port, ios_port, check):
+    """Install, update or remove the Android port-range redirect."""
+    unit_path = UNIT.parent / PORT_RANGE_UNIT
+    selected = parse_port_range(spec)
+    if selected is None:
+        if unit_path.exists() and not check:
+            subprocess.run(["systemctl", "disable", "--now", PORT_RANGE_UNIT], capture_output=True)
+            unit_path.unlink(missing_ok=True)
+            NFT_FILE.unlink(missing_ok=True)
+            checked("systemctl", "daemon-reload")
+            done("Removed the Android UDP port-range redirect.")
+        return None
+    first, last = selected
+    if first <= ios_port <= last:
+        raise ValueError(f"The iPhone port {ios_port} must stay outside the port range {first}-{last}.")
+    busy = other_udp_listeners(first, last, {legacy_port})
+    if busy:
+        raise ValueError(f"UDP ports {', '.join(map(str, busy))} are in use inside {first}-{last}; "
+                         "choose another --port-range or --port-range off.")
+    nft = shutil.which("nft")
+    if not nft:
+        if check:
+            print("Would install nftables for the Android port-range redirect.")
+            return selected
+        if not shutil.which("apt-get"):
+            raise ValueError("Install nftables (the nft command) for the port-range redirect.")
+        subprocess.run(["apt-get", "install", "-y", "nftables"], check=True)
+        nft = shutil.which("nft") or "/usr/sbin/nft"
+    rules = port_range_rules(first, last, legacy_port)
+    if check:
+        print(f"Would redirect UDP {first}-{last} to the Android listener on {legacy_port}.")
+        return selected
+    changed = write_managed(NFT_FILE, rules)
+    changed |= write_managed(unit_path, f"""# Managed by the Litron listener installer.
+[Unit]
+Description=Redirect Android UDP ports {first}-{last} to the legacy Hysteria listener
+After=network-pre.target nftables.service
+Wants=network-pre.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart={nft} -f {NFT_FILE}
+ExecStop=-{nft} delete table inet {NFT_TABLE}
+
+[Install]
+WantedBy=multi-user.target
+""")
+    if changed:
+        checked("systemctl", "daemon-reload")
+        checked("systemctl", "enable", PORT_RANGE_UNIT)
+        checked("systemctl", "restart", PORT_RANGE_UNIT)
+    else:
+        checked("systemctl", "enable", "--now", PORT_RANGE_UNIT)
+    checked(nft, "list", "table", "inet", NFT_TABLE)
+    done(f"Android clients may use any UDP port {first}-{last} (redirected to {legacy_port}).")
+    return selected
+
+
+def apply_legacy_obfs(value, check):
+    """Set (or clear with "none") the obfuscation password on the legacy listener only."""
+    if value is None:
+        return
+    clear = value.lower() == "none"
+    if not clear and not re.fullmatch(r"[A-Za-z0-9._~@+-]{1,64}", value):
+        raise ValueError("Use an --obfs value of 1-64 letters, digits or ._~@+- (or none to remove it).")
+    config = json.loads(ANDROID_CONFIG.read_text())
+    if config.get("obfs") == (None if clear else value):
+        return
+    if check:
+        print("Would " + ("remove" if clear else "set") + " the Android listener's obfs password.")
+        return
+    original = ANDROID_CONFIG.read_bytes()
+    if clear:
+        config.pop("obfs", None)
+    else:
+        config["obfs"] = value
+    stat = ANDROID_CONFIG.stat()
+    with tempfile.NamedTemporaryFile(dir=ANDROID_CONFIG.parent, delete=False) as tmp:
+        try:
+            tmp.write((json.dumps(config, indent=2) + "\n").encode())
+            tmp.flush()
+            os.fchmod(tmp.fileno(), stat.st_mode & 0o777)
+            os.replace(tmp.name, ANDROID_CONFIG)
+        finally:
+            Path(tmp.name).unlink(missing_ok=True)
+    port = int(config["listen"].rsplit(":", 1)[1])
+    try:
+        checked("systemctl", "try-restart", LEGACY)
+        wait_for_socket(port, LEGACY)
+    except BaseException:
+        ANDROID_CONFIG.write_bytes(original)
+        subprocess.run(["systemctl", "try-restart", LEGACY], capture_output=True)
+        raise
+    done("Android obfs " + ("removed." if clear else "set. Put the same value in the server's Username field in Litron Admin."))
+
+
+def uninstall(args):
+    """Remove everything this installer added. The legacy service stays unless --remove-legacy."""
+    if os.geteuid() != 0 or sys.platform != "linux":
+        raise ValueError("Run this on the Linux server as root.")
+    legacy_unit = UNIT.parent / LEGACY
+    ours = legacy_unit.is_file() and "Description=Litron legacy Hysteria v1" in legacy_unit.read_text()
+    if args.remove_legacy and not ours:
+        raise ValueError(f"{LEGACY} was not created by this installer; remove it with its own uninstaller.")
+    plan = [f"iPhone listener ({UNIT.name}) and {CONFIG.parent}",
+            f"watchdog ({WATCHDOG}.timer), port-range redirect ({PORT_RANGE_UNIT})",
+            f"listener drop-ins, renewal hooks and {MENU}"]
+    if args.remove_legacy:
+        plan.append(f"Android listener ({LEGACY}); {ANDROID_CONFIG} is kept")
+    print("This will remove:")
+    for item in plan:
+        print(f"  • {item}")
+    if not args.yes:
+        if not sys.stdin.isatty():
+            raise ValueError("Add --yes to uninstall without a prompt.")
+        if input("Type uninstall to continue: ").strip() != "uninstall":
+            print("Cancelled.")
+            return
+    with LOCK.open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        units = [UNIT.name, f"{WATCHDOG}.timer", f"{WATCHDOG}.service", PORT_RANGE_UNIT]
+        if args.remove_legacy:
+            units.append(LEGACY)
+        for unit in units:
+            subprocess.run(["systemctl", "disable", "--now", unit], capture_output=True)
+        for name in (UNIT.name, f"{WATCHDOG}.timer", f"{WATCHDOG}.service", PORT_RANGE_UNIT):
+            (UNIT.parent / name).unlink(missing_ok=True)
+        if args.remove_legacy:
+            legacy_unit.unlink(missing_ok=True)
+        for unit in (UNIT.name, LEGACY):
+            directory = UNIT.parent / f"{unit}.d"
+            for name in ("10-litron-autorestart.conf", "20-litron-logging.conf"):
+                (directory / name).unlink(missing_ok=True)
+            with contextlib.suppress(OSError):
+                directory.rmdir()
+        shutil.rmtree(CONFIG.parent, ignore_errors=True)
+        NFT_FILE.unlink(missing_ok=True)
+        with contextlib.suppress(OSError):
+            NFT_FILE.parent.rmdir()
+        for hook in ("litron-hysteria-ios", "litron-hysteria-legacy"):
+            (ACME_DIR / "renewal-hooks/deploy" / hook).unlink(missing_ok=True)
+        if MENU.is_file() and MENU.read_bytes().startswith(MENU_MARKER):
+            MENU.unlink()
+        subprocess.run(["systemctl", "daemon-reload"], check=True)
+        if not args.remove_legacy:
+            # Without the drop-ins it returns to its own unit's settings.
+            subprocess.run(["systemctl", "try-restart", LEGACY], capture_output=True)
+    done("Litron listener components removed.")
+    print(f"{DIM}Kept: TLS certificates in {ACME_DIR}, {BINARY}, firewall rules"
+          + ("" if args.remove_legacy else f" and the Android listener ({LEGACY})")
+          + (f", {ANDROID_CONFIG}" if args.remove_legacy else "") + f".{RESET}")
+
+
 MENU_MARKER = b"#!/usr/bin/env python3\n# Litron dual-listener manager\n"
 
 
@@ -473,13 +685,25 @@ def main(combined=False):
     if combined:
         parser.description = "Install or adopt the legacy service, add iPhone support and install the listener manager."
         parser.add_argument("--legacy-config", type=Path, help="restore legacy service from this existing JSON on a fresh host")
+        parser.add_argument("--port-range", default=DEFAULT_PORT_RANGE,
+                            help=f"UDP ports redirected to the Android listener (default {DEFAULT_PORT_RANGE}; 'off' disables)")
+        parser.add_argument("--obfs", help="set the Android listener's obfs password ('none' removes it)")
+        parser.add_argument("--uninstall", action="store_true", help="remove the iPhone listener and everything this installer added")
+        parser.add_argument("--remove-legacy", action="store_true", help="with --uninstall, also remove an Android service this installer created")
+        parser.add_argument("--yes", action="store_true", help="with --uninstall, skip the confirmation prompt")
     args = parser.parse_args()
     print_banner("Combined Installer" if combined else "iPhone Listener Installer")
+    if getattr(args, "uninstall", False):
+        uninstall(args)
+        return
+    if getattr(args, "remove_legacy", False):
+        raise ValueError("--remove-legacy only applies with --uninstall.")
+    port_range = parse_port_range(args.port_range) if combined else None
     os.environ["LC_ALL"] = "C"
     if os.geteuid() != 0 or sys.platform != "linux":
         raise ValueError("Run this on the Linux server as root.")
-    if not (1024 <= args.port <= 65535) or 10000 <= args.port <= 65000:
-        raise ValueError("Choose an unprivileged port outside the upstream Android redirection range (e.g. 8443).")
+    if not (1024 <= args.port <= 65535) or 10000 <= args.port <= 65000 and (not combined or port_range):
+        raise ValueError("Choose an unprivileged port outside the Android redirection range 10000-65000 (e.g. 8443).")
     if not args.hostname and sys.stdin.isatty():
         args.hostname = input("iPhone VPN DNS hostname: ").strip()
     if args.hostname:
@@ -570,6 +794,11 @@ def main(combined=False):
             raise
     if args.check:
         install_locked()
+        if combined:
+            apply_legacy_obfs(args.obfs, True)
+            legacy_port = listener_port_of(original)
+            if legacy_port:
+                configure_port_range(args.port_range, legacy_port, args.port, True)
         return
     with LOCK.open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
@@ -581,6 +810,10 @@ def main(combined=False):
             except (OSError, ValueError, KeyError, IndexError):
                 pass
         install_autorestart([LEGACY, UNIT.name] if combined else [UNIT.name], watchdog=combined, ports=ports)
+        if combined:
+            apply_legacy_obfs(args.obfs, False)
+            if LEGACY in ports:
+                configure_port_range(args.port_range, ports[LEGACY], args.port, False)
     print()
     done(f"Ready: {UNIT.name}. The hosting provider must allow inbound UDP {args.port}.")
     done("Auto-restart: systemd restarts a listener whenever it exits."

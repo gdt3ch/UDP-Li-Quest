@@ -20,6 +20,12 @@ On a replacement VPS, restore the legacy certificate, key and any ACL or other r
 
 The menu provides per-service status, start, stop, restart, warning logs and password management. Adding or revoking a password restarts the selected listener if active, briefly interrupting its sessions. A failed restart restores the previous configuration. To see both statuses directly, run `sudo litron-menu status`. To restart only the iPhone listener, run `sudo litron-menu restart ios`.
 
+**Android port range.** Android "UDP Custom" clients may connect to any UDP port from 10000 to 65000. The combined installer redirects that range to the Android listener with a dedicated nftables table (`inet litron_udp`), loaded by `litron-udp-port-range.service`. Only new flows are redirected, so the server's own outbound UDP is unaffected. The watchdog reapplies the table if a firewall reload removes it. Use `--port-range 20000-50000` to change it or `--port-range off` to remove it. The installer refuses a range that would hide another UDP service. Your provider firewall must allow the whole range.
+
+**Obfs.** `--obfs VALUE` sets an obfuscation password on the Android listener only (`--obfs none` removes it). The Android app sends the server's Username field from Litron Admin as its obfs, so both must match. The iPhone listener never uses obfs.
+
+**Uninstall.** `sudo python3 install-combined.py --uninstall` removes the iPhone listener, the watchdog, the port-range redirect, the drop-ins, renewal hooks and `litron-menu`, after you confirm. The Android listener keeps running unless you add `--remove-legacy`, which only removes a service this installer created and keeps `/etc/hysteria/config.json`. Certificates, the Hysteria binary and firewall rules are kept.
+
 **Auto-restart.** Both listeners get a systemd drop-in (`Restart=always`, no start-rate limit), so a crash or any exit restarts them after 3 seconds. In combined mode, `litron-listeners-watchdog.timer` also checks every minute. It restarts an enabled listener that is stopped, failed or no longer bound to its UDP port, including after a manual `systemctl stop`. To keep a listener down on purpose, use `sudo litron-menu stop <legacy|ios>`. That hold lasts until `start`, `restart` or a reboot. `systemctl disable` also exempts a listener from the watchdog.
 
 ## Add Litron iPhone support to an existing server

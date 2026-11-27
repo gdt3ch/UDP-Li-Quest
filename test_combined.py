@@ -28,7 +28,8 @@ class CombinedTests(unittest.TestCase):
         self.addCleanup(self.stack.close)
         self.root = Path(self.stack.enter_context(tempfile.TemporaryDirectory()))
         for key, name in {"CONFIG": "ios/config.json", "UNIT": "ios.service", "ANDROID_CONFIG": "legacy/config.json",
-                          "LOCK": "ios.lock", "MENU": "bin/litron-menu"}.items():
+                          "LOCK": "ios.lock", "MENU": "bin/litron-menu", "NFT_FILE": "litron/udp-port-range.nft",
+                          "ACME_DIR": "le"}.items():
             self.stack.enter_context(patch.object(install, key, self.root / name))
         self.source = self.root / "backup.json"
         self.source.write_text(json.dumps({"listen": ":36712", "cert": "chain", "key": "key", "auth":
@@ -44,6 +45,8 @@ class CombinedTests(unittest.TestCase):
         self.stack.enter_context(patch.object(install, "validate_certificate"))
         self.stack.enter_context(patch.object(install, "open_firewall"))
         self.stack.enter_context(patch.object(install, "checked", self.checked))
+        self.stack.enter_context(patch.object(install.shutil, "which", lambda name: f"/usr/sbin/{name}"))
+        self.ss_output = "pid=317,fd=4"
         self.stack.enter_context(contextlib.redirect_stdout(io.StringIO()))
 
     def checked(self, *args):
@@ -57,7 +60,7 @@ class CombinedTests(unittest.TestCase):
         if "MainPID" in args:
             return "317"
         if args[0] == "ss" and (("ss", "-H", "-lunp") == args[:3]):
-            return "pid=317,fd=4"
+            return self.ss_output
         return ""
 
     def run_install(self, *args):
@@ -204,6 +207,68 @@ class CombinedTests(unittest.TestCase):
         self.assertIn('exec "$$0" "$$@" > >(', dropin)
         unit.write_text("[Service]\nExecStart=/usr/bin/other-daemon\n")
         self.assertIsNone(install.logging_dropin("ios.service"))
+
+    def test_port_range_redirects_to_legacy_and_can_be_turned_off(self):
+        self.run_install("--legacy-config", str(self.source))
+        rules = install.NFT_FILE.read_text()
+        self.assertIn("udp dport 10000-65000 redirect to :36712", rules)
+        self.assertIn('iifname != "lo"', rules)
+        self.assertIn("delete table inet litron_udp", rules, "reloading must replace, not duplicate, the rules")
+        unit = (self.root / install.PORT_RANGE_UNIT).read_text()
+        self.assertIn(f"ExecStart=/usr/sbin/nft -f {install.NFT_FILE}", unit)
+        self.assertIn(("systemctl", "enable", install.PORT_RANGE_UNIT), self.calls)
+        with patch.object(install.subprocess, "run"):
+            self.run_install("--port-range", "off")
+        self.assertFalse(install.NFT_FILE.exists())
+        self.assertFalse((self.root / install.PORT_RANGE_UNIT).exists())
+
+    def test_port_range_validation(self):
+        self.assertEqual(install.parse_port_range("20000-50000"), (20000, 50000))
+        self.assertIsNone(install.parse_port_range("off"))
+        for bad in ("50000-20000", "80-90000", "abc"):
+            with self.assertRaises(ValueError):
+                install.parse_port_range(bad)
+        self.ss_output = ('UNCONN 0 0 *:36712 *:* users:(("hysteria",pid=1,fd=3))\n'
+                          'UNCONN 0 0 *:51820 *:* users:(("wireguard",pid=2,fd=3))')
+        with self.assertRaisesRegex(ValueError, "51820"):
+            install.configure_port_range("10000-65000", 36712, 8443, check=True)
+        with self.assertRaisesRegex(ValueError, "iPhone port"):
+            install.configure_port_range("1024-9000", 36712, 8443, check=True)
+
+    def test_obfs_applies_to_legacy_only_and_rolls_back(self):
+        self.run_install("--legacy-config", str(self.source))
+        self.run_install("--obfs", "secret-obfs")
+        self.assertEqual(json.loads(install.ANDROID_CONFIG.read_text())["obfs"], "secret-obfs")
+        self.assertNotIn("obfs", json.loads(install.CONFIG.read_text()))
+        self.run_install("--obfs", "none")
+        self.assertNotIn("obfs", json.loads(install.ANDROID_CONFIG.read_text()))
+        with self.assertRaisesRegex(ValueError, "--obfs value"):
+            install.apply_legacy_obfs("bad value!", check=False)
+        before = install.ANDROID_CONFIG.read_bytes()
+        with patch.object(install, "wait_for_socket", side_effect=ValueError("bind failed")), \
+                patch.object(install.subprocess, "run"):
+            with self.assertRaisesRegex(ValueError, "bind failed"):
+                install.apply_legacy_obfs("another", check=False)
+        self.assertEqual(install.ANDROID_CONFIG.read_bytes(), before)
+
+    def test_uninstall_removes_litron_parts_and_keeps_legacy_by_default(self):
+        self.run_install("--legacy-config", str(self.source))
+        with patch.object(install.subprocess, "run") as run:
+            with patch.object(install.sys, "argv", ["install-combined.py", "--uninstall", "--yes"]):
+                install.main(combined=True)
+        for path in (install.UNIT, install.CONFIG, install.MENU, install.NFT_FILE,
+                     self.root / install.PORT_RANGE_UNIT, self.root / f"{install.WATCHDOG}.timer",
+                     self.root / f"{install.LEGACY}.d" / "20-litron-logging.conf"):
+            self.assertFalse(path.exists(), path)
+        self.assertTrue((self.root / install.LEGACY).exists())
+        self.assertTrue(install.ANDROID_CONFIG.exists())
+        disabled = [c.args[0][-1] for c in run.call_args_list if c.args[0][:3] == ["systemctl", "disable", "--now"]]
+        self.assertNotIn(install.LEGACY, disabled)
+        with patch.object(install.subprocess, "run"):
+            with patch.object(install.sys, "argv", ["install-combined.py", "--uninstall", "--remove-legacy", "--yes"]):
+                install.main(combined=True)
+        self.assertFalse((self.root / install.LEGACY).exists())
+        self.assertTrue(install.ANDROID_CONFIG.exists(), "the legacy configuration is kept")
 
 
 if __name__ == "__main__":

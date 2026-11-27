@@ -21,6 +21,9 @@ SERVICES = {
 # An operator stop from this menu holds the listener down until start/restart or reboot.
 HOLD_DIR = Path("/run/litron-listeners")
 WATCHDOG = "litron-listeners-watchdog"
+PORT_RANGE_UNIT = "litron-udp-port-range.service"
+NFT_TABLE = "litron_udp"
+NFT_FILE = Path("/etc/litron/udp-port-range.nft")
 ACTIONS = {"1": "status", "2": "start", "3": "stop", "4": "restart", "5": "logs", "9": "follow logs",
            "6": "list passwords", "7": "add password", "8": "revoke password"}
 ACTION_TITLES = {"logs": "Recent logs", "follow logs": "Live logs"}
@@ -177,6 +180,18 @@ def certificate_summary(unit):
             except (OSError, subprocess.CalledProcessError, IndexError):
                 return None
     return None
+
+
+def port_range_summary():
+    try:
+        match = re.search(r"udp dport (\d+)-(\d+) redirect to :(\d+)", NFT_FILE.read_text())
+    except OSError:
+        match = None
+    if not match:
+        return f"{C.dim}off (only the listen port){C.reset}"
+    state = unit_properties(PORT_RANGE_UNIT, "ActiveState").get("ActiveState")
+    badge = f"{C.green}●{C.reset}" if state == "active" else f"{C.red}○ {state}{C.reset}"
+    return f"{badge} UDP {match[1]}–{match[2]} → {match[3]}"
 
 
 def host_summary():
@@ -366,6 +381,13 @@ def manage(name, action):
                 rows.append(("Memory", f"{int(memory) / 1048576:.1f} MiB"))
         rows.append(("Restarts", props.get("NRestarts", "—")))
         rows.append(("Auto-restart", props.get("Restart", "—")))
+        if name == "legacy":
+            rows.append(("Port range", port_range_summary()))
+            try:
+                obfs = "set" if json.loads(path.read_text()).get("obfs") else "none"
+            except (OSError, ValueError):
+                obfs = "—"
+            rows.append(("Obfs", obfs))
         if name == "ios":
             certificate = certificate_summary(unit)
             if certificate:
@@ -462,6 +484,12 @@ def watchdog():
                 reason = f"{active}"
             print(f"{unit} is {reason}; restarting.")
             subprocess.run(["systemctl", "restart", unit], check=False)
+        # Something like `systemctl restart nftables` flushes every table; put the redirect back.
+        if NFT_FILE.is_file() and subprocess.run(
+                ["systemctl", "is-enabled", "--quiet", PORT_RANGE_UNIT]).returncode == 0:
+            if subprocess.run(["nft", "list", "table", "inet", NFT_TABLE], capture_output=True).returncode:
+                print(f"{NFT_TABLE} nftables table missing; reapplying.")
+                subprocess.run(["systemctl", "restart", PORT_RANGE_UNIT], check=False)
 
 
 def dispatch(name, action):
