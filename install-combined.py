@@ -27,8 +27,9 @@ LOCK = Path("/run/lock/litron-hysteria-ios.lock")
 PORT_RANGE_UNIT = "litron-udp-port-range.service"
 NFT_TABLE = "litron_udp"
 NFT_FILE = Path("/etc/litron/udp-port-range.nft")
-DEFAULT_PORT_RANGE = "10000-50000"
-DEFAULT_IOS_PORT_RANGE = "50001-65000"
+DEFAULT_PORT_RANGE = "10000-65000"
+# Off by default: iPhone builds 7+ send obfs and share the legacy listener and its range.
+DEFAULT_IOS_PORT_RANGE = "off"
 # The Android app always hops across this range (UDPTunnel.java).
 ANDROID_HOP_RANGE = (20000, 50000)
 

@@ -211,6 +211,10 @@ class CombinedTests(unittest.TestCase):
     def test_port_range_redirects_to_legacy_and_can_be_turned_off(self):
         self.run_install("--legacy-config", str(self.source))
         rules = install.NFT_FILE.read_text()
+        self.assertIn('udp dport 10000-65000 redirect to :36712 comment "android"', rules)
+        self.assertNotIn(":8443", rules, "by default both apps share the legacy listener's range")
+        self.run_install("--port-range", "10000-50000", "--ios-port-range", "50001-65000")
+        rules = install.NFT_FILE.read_text()
         self.assertIn('udp dport 10000-50000 redirect to :36712 comment "android"', rules)
         self.assertIn('udp dport 50001-65000 redirect to :8443 comment "iphone"', rules)
         self.assertIn('iifname != "lo"', rules)
@@ -218,7 +222,7 @@ class CombinedTests(unittest.TestCase):
         unit = (self.root / install.PORT_RANGE_UNIT).read_text()
         self.assertIn(f"ExecStart=/usr/sbin/nft -f {install.NFT_FILE}", unit)
         self.assertIn(("systemctl", "enable", install.PORT_RANGE_UNIT), self.calls)
-        self.run_install("--port-range", "off")
+        self.run_install("--port-range", "off", "--ios-port-range", "50001-65000")
         self.assertNotIn(":36712", install.NFT_FILE.read_text())
         self.assertIn(":8443", install.NFT_FILE.read_text())
         with patch.object(install.subprocess, "run"):
