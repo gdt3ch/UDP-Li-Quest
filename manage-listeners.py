@@ -7,6 +7,7 @@ import fcntl
 import json
 import os
 from pathlib import Path
+import re
 import secrets
 import subprocess
 import sys
@@ -20,61 +21,81 @@ SERVICES = {
 # An operator stop from this menu holds the listener down until start/restart or reboot.
 HOLD_DIR = Path("/run/litron-listeners")
 WATCHDOG = "litron-listeners-watchdog"
-ACTIONS = {"1": "status", "2": "start", "3": "stop", "4": "restart", "5": "logs",
+ACTIONS = {"1": "status", "2": "start", "3": "stop", "4": "restart", "5": "logs", "9": "follow logs",
            "6": "list passwords", "7": "add password", "8": "revoke password"}
+ACTION_TITLES = {"logs": "Recent logs", "follow logs": "Live logs"}
 
 LABELS = {"legacy": "Android", "ios": "iPhone"}
+# Hysteria v1 prints its whole config, passwords included, in this startup line.
+SECRET_LOG_LINE = "Server configuration loaded"
+ANSI = re.compile(r"\033\[[0-9;]*[A-Za-z]")
+WIDTH = 60
 
 
 # --- Presentation -----------------------------------------------------------
 
-def _color_enabled():
-    return sys.stdout.isatty() and not os.environ.get("NO_COLOR") and os.environ.get("TERM") != "dumb"
-
-
 class C:
-    """ANSI styles; empty strings when output is not a colour terminal."""
-    on = _color_enabled()
-    reset = "\033[0m" if on else ""
-    bold = "\033[1m" if on else ""
-    dim = "\033[2m" if on else ""
-    red = "\033[31m" if on else ""
-    green = "\033[32m" if on else ""
-    yellow = "\033[33m" if on else ""
-    blue = "\033[34m" if on else ""
-    magenta = "\033[35m" if on else ""
-    cyan = "\033[36m" if on else ""
+    """ANSI styles. `set_color` fills them in; they stay empty for plain output."""
+    on = False
+    reset = bold = dim = red = green = yellow = blue = magenta = cyan = white = ""
+    gradient = ("",) * 6
+
+
+def set_color(on):
+    on = bool(on) and not os.environ.get("NO_COLOR") and os.environ.get("TERM") != "dumb"
+    codes = dict(reset="0", bold="1", dim="2", red="91", green="92", yellow="93", blue="94",
+                 magenta="95", cyan="96", white="97")
+    C.on = on
+    for name, code in codes.items():
+        setattr(C, name, f"\033[{code}m" if on else "")
+    # Magenta-to-cyan sweep for the wordmark (256-colour palette).
+    C.gradient = tuple(f"\033[1;38;5;{n}m" if on else "" for n in (201, 165, 129, 99, 69, 45))
+
+
+# `ssh host litron-menu status` has no TTY but is still read by a person in a terminal.
+set_color(sys.stdout.isatty() or os.environ.get("FORCE_COLOR") or os.environ.get("SSH_CONNECTION"))
 
 
 def visible_len(text):
-    import re
-    return len(re.sub(r"\033\[[0-9;]*m", "", text))
+    return len(ANSI.sub("", text))
 
 
 def pad(text, width):
     return text + " " * max(0, width - visible_len(text))
 
 
-def box(lines, width=58, color=None):
+def box(lines, width=WIDTH, color=None):
     color = color or C.cyan
-    top = f"{color}╭{'─' * (width - 2)}╮{C.reset}"
-    bottom = f"{color}╰{'─' * (width - 2)}╯{C.reset}"
-    body = [f"{color}│{C.reset} {pad(line, width - 4)} {color}│{C.reset}" for line in lines]
-    return "\n".join([top, *body, bottom])
+    inner = width - 4
+    out = [f"{color}╭{'─' * (width - 2)}╮{C.reset}"]
+    out += [f"{color}│{C.reset} {pad(line, inner)} {color}│{C.reset}" for line in lines]
+    out.append(f"{color}╰{'─' * (width - 2)}╯{C.reset}")
+    return "\n".join(out)
+
+
+def wordmark():
+    letters = "LITRON"
+    return " ".join(f"{C.gradient[i]}{ch}{C.reset}" for i, ch in enumerate(letters))
 
 
 def banner(subtitle):
-    title = f"{C.bold}{C.magenta}L I T R O N{C.reset}  {C.dim}·{C.reset}  {C.bold}{subtitle}{C.reset}"
-    return box([title, f"{C.dim}Hysteria v1 listeners · Android + iPhone{C.reset}"])
+    title = f"{wordmark()}   {C.dim}│{C.reset}  {C.bold}{C.white}{subtitle}{C.reset}"
+    return box([title, f"{C.dim}Hysteria v1 listeners  ·  Android + iPhone{C.reset}"])
 
 
 def rule(title):
-    return f"{C.cyan}──{C.reset} {C.bold}{title}{C.reset} {C.cyan}{'─' * max(2, 52 - len(title))}{C.reset}"
+    return f"  {C.cyan}━━{C.reset} {C.bold}{title}{C.reset} {C.cyan}{'━' * max(2, WIDTH - 7 - len(title))}{C.reset}"
+
+
+def key(k):
+    return f"{C.cyan}[{C.reset}{C.bold}{C.white}{k}{C.reset}{C.cyan}]{C.reset}"
 
 
 def clear_screen():
-    if C.on:
+    if sys.stdout.isatty():
         print("\033[2J\033[H", end="")
+    else:
+        print("\n")
 
 
 def human_duration(seconds):
@@ -104,13 +125,17 @@ def listener_port(path):
         return None
 
 
-def since(monotonic_usec):
+def age_seconds(monotonic_usec):
     try:
         with open("/proc/uptime") as stream:
-            uptime = float(stream.read().split()[0])
-        return human_duration(uptime - int(monotonic_usec) / 1_000_000)
+            return float(stream.read().split()[0]) - int(monotonic_usec) / 1_000_000
     except (OSError, ValueError):
-        return "—"
+        return None
+
+
+def since(monotonic_usec):
+    age = age_seconds(monotonic_usec)
+    return "—" if age is None else human_duration(age)
 
 
 def state_badge(name, props):
@@ -118,9 +143,21 @@ def state_badge(name, props):
     if props.get("LoadState") != "loaded":
         return f"{C.dim}○ not installed{C.reset}"
     if (HOLD_DIR / f"{name}.stopped").exists() and active != "active":
-        return f"{C.yellow}◼ held stopped{C.reset}"
+        return f"{C.yellow}◼ held{C.reset}"
     return {"active": f"{C.green}● running{C.reset}", "failed": f"{C.red}✖ failed{C.reset}",
             "activating": f"{C.yellow}◌ starting{C.reset}"}.get(active, f"{C.red}○ {active}{C.reset}")
+
+
+def online_clients(unit, props):
+    """Connected minus disconnected clients since the listener last started."""
+    age = age_seconds(props.get("ActiveEnterTimestampMonotonic", "0"))
+    if props.get("ActiveState") != "active" or age is None:
+        return None
+    try:
+        text = output("journalctl", "-u", unit, "--since", f"-{int(age) + 2}s", "-o", "cat", "--no-pager", "-q")
+    except (OSError, subprocess.CalledProcessError):
+        return None
+    return max(0, text.count("Client connected") - text.count("Client disconnected"))
 
 
 def certificate_summary(unit):
@@ -135,51 +172,134 @@ def certificate_summary(unit):
             try:
                 end = output("openssl", "x509", "-in", chain, "-noout", "-enddate").split("=", 1)[1]
                 subject = output("openssl", "x509", "-in", chain, "-noout", "-subject").rsplit("=", 1)[-1].strip()
-                return f"{subject} · valid until {' '.join(end.split()[0:2] + end.split()[3:4])}"
+                parts = end.split()
+                return f"{subject}  {C.dim}·{C.reset}  until {' '.join(parts[0:2] + parts[3:4])}"
             except (OSError, subprocess.CalledProcessError, IndexError):
                 return None
     return None
 
 
 def host_summary():
-    lines = []
+    rows = []
     try:
         hostname = output("hostname")
         addresses = output("hostname", "-I").split()
         address = next((a for a in addresses if ":" not in a), addresses[0] if addresses else "")
-        lines.append(f"{C.dim}Host{C.reset}      {hostname}  {C.dim}·{C.reset}  {address}")
+        rows.append(("Host", f"{C.bold}{hostname}{C.reset}  {C.dim}·{C.reset}  {address}"))
     except (OSError, subprocess.CalledProcessError):
         pass
     try:
         with open("/proc/uptime") as stream:
-            lines.append(f"{C.dim}Uptime{C.reset}    {human_duration(float(stream.read().split()[0]))}"
-                         f"     {C.dim}Time{C.reset}  {time.strftime('%Y-%m-%d %H:%M %Z')}")
+            rows.append(("Uptime", f"{human_duration(float(stream.read().split()[0]))}"
+                                   f"   {C.dim}·{C.reset}   {time.strftime('%Y-%m-%d %H:%M %Z')}"))
     except OSError:
         pass
     timer = unit_properties(f"{WATCHDOG}.timer", "ActiveState").get("ActiveState")
-    watch = f"{C.green}● on{C.reset} (every minute)" if timer == "active" else f"{C.yellow}○ off{C.reset}"
-    lines.append(f"{C.dim}Watchdog{C.reset}  {watch}")
-    return lines
+    rows.append(("Watchdog", f"{C.green}● on{C.reset}  {C.dim}·  checks every minute{C.reset}" if timer == "active"
+                 else f"{C.yellow}○ off{C.reset}"))
+    return rows
 
 
 def dashboard():
     print(banner("Listener Manager"))
-    for line in host_summary():
-        print(f"  {line}")
+    for label, value in host_summary():
+        print(f"  {C.dim}{pad(label, 10)}{C.reset}{value}")
     print()
-    print(f"  {C.dim}{pad('#', 3)}{pad('LISTENER', 10)}{pad('STATE', 17)}{pad('PORT', 12)}{pad('UP', 9)}RESTARTS{C.reset}")
+    print(rule("Listeners"))
+    print(f"  {C.dim}{pad('', 4)}{pad('NAME', 10)}{pad('STATE', 13)}{pad('PORT', 12)}{pad('ONLINE', 9)}UPTIME{C.reset}")
     for index, (name, (unit, path)) in enumerate(SERVICES.items(), 1):
-        props = unit_properties(unit, "LoadState", "ActiveState", "ActiveEnterTimestampMonotonic", "NRestarts")
+        props = unit_properties(unit, "LoadState", "ActiveState", "ActiveEnterTimestampMonotonic")
         port = listener_port(path)
+        clients = online_clients(unit, props)
         up = since(props.get("ActiveEnterTimestampMonotonic", "0")) if props.get("ActiveState") == "active" else "—"
-        print(f"  {C.bold}{pad(str(index), 3)}{C.reset}{pad(LABELS[name], 10)}{pad(state_badge(name, props), 17)}"
-              f"{pad(f'UDP {port}' if port else '—', 12)}{pad(up, 9)}{props.get('NRestarts', '—')}")
+        online = "—" if clients is None else (f"{C.green}{clients}{C.reset}" if clients else f"{C.dim}0{C.reset}")
+        print(f"  {pad(key(index), 4)}{C.bold}{pad(LABELS[name], 10)}{C.reset}{pad(state_badge(name, props), 13)}"
+              f"{pad(f'UDP {port}' if port else '—', 12)}{pad(online, 9)}{up}")
     print()
 
 
 def pause():
     if sys.stdin.isatty():
         input(f"\n  {C.dim}Press Enter to continue…{C.reset}")
+    else:
+        print()
+
+
+# --- Logs -------------------------------------------------------------------
+
+LEVEL_STYLE = {"INFO": "cyan", "WARN": "yellow", "WARNING": "yellow", "ERROR": "red", "ERRO": "red",
+               "FATAL": "red", "FATA": "red", "DEBUG": "dim", "DEBU": "dim"}
+HYSTERIA_LINE = re.compile(r"^\S+\s+\[(?P<level>[A-Z]+)\]\s*(?P<fields>(?:\[[^\]]*\]\s*)*)(?P<msg>.*)$")
+
+
+def secret_values(path):
+    try:
+        passwords = json.loads(path.read_text()).get("auth", {}).get("config", [])
+    except (OSError, ValueError, AttributeError):
+        return []
+    return [p for p in passwords if isinstance(p, str) and len(p) >= 4] if isinstance(passwords, list) else []
+
+
+def format_log(entry, secrets_):
+    """Render one `journalctl -o json` entry, or None to hide it."""
+    message = entry.get("MESSAGE", "")
+    if isinstance(message, list):  # journald stores lines with control characters as bytes
+        message = bytes(message).decode("utf-8", "replace")
+    message = ANSI.sub("", str(message)).strip()
+    if not message or SECRET_LOG_LINE in message:
+        return None
+    for secret in secrets_:
+        message = message.replace(secret, "••••••")
+    try:
+        stamp = time.strftime("%m-%d %H:%M:%S", time.localtime(int(entry["__REALTIME_TIMESTAMP"]) / 1_000_000))
+    except (KeyError, ValueError):
+        stamp = "--:--:--"
+    match = HYSTERIA_LINE.match(message)
+    if not match:
+        return f"  {C.dim}{stamp}  {pad('SYS', 5)} {message}{C.reset}"
+    level = match["level"]
+    text = match["msg"].strip()
+    fields = "  ".join(f.strip("[] ").replace(":", "=", 1) for f in re.findall(r"\[[^\]]*\]", match["fields"]))
+    color = getattr(C, LEVEL_STYLE.get(level, "white"))
+    if text == "Client connected":
+        text = f"{C.green}▲ {text}{C.reset}"
+    elif text == "Client disconnected":
+        text = f"{C.yellow}▼ {text}{C.reset}"
+    elif "failed" in text.lower() or level in ("ERROR", "ERRO", "FATAL", "FATA"):
+        text = f"{C.red}✖ {text}{C.reset}"
+    elif text == "Server up and running":
+        text = f"{C.green}● {text}{C.reset}"
+    return f"  {C.dim}{stamp}{C.reset}  {color}{pad(level[:4], 5)}{C.reset} {text}  {C.dim}{fields}{C.reset}".rstrip()
+
+
+def journal_units(names):
+    return [arg for name in names for arg in ("-u", SERVICES[name][0])]
+
+
+def show_logs(names, follow=False, lines=60):
+    secrets_ = [s for name in names for s in secret_values(SERVICES[name][1])]
+    title = " + ".join(LABELS[n] for n in names)
+    print(rule(f"{title} · {'live (Ctrl+C to return)' if follow else f'last {lines} lines'}"))
+    command = ["journalctl", *journal_units(names), "-n", str(lines), "-o", "json", "--no-pager", "-q"]
+    if follow:
+        command.append("-f")
+    shown = 0
+    with subprocess.Popen(command, stdout=subprocess.PIPE, text=True) as process:
+        try:
+            for raw in process.stdout:
+                try:
+                    line = format_log(json.loads(raw), secrets_)
+                except ValueError:
+                    continue
+                if line:
+                    print(line, flush=True)
+                    shown += 1
+        except KeyboardInterrupt:
+            pass
+        finally:
+            process.terminate()
+    if not shown:
+        print(f"  {C.dim}No log entries yet. Connections appear here once clients connect.{C.reset}")
 
 
 def output(*command):
@@ -235,7 +355,7 @@ def manage(name, action):
         props = unit_properties(unit, "LoadState", "ActiveState", "UnitFileState", "MainPID",
                                 "ActiveEnterTimestampMonotonic", "NRestarts", "MemoryCurrent", "Restart")
         port = listener_port(path)
-        rows = [("Service", unit), ("State", state_badge(name, props)),
+        rows = [("Service", f"{C.bold}{unit}{C.reset}"), ("State", state_badge(name, props)),
                 ("Boot", "enabled" if props.get("UnitFileState") == "enabled" else props.get("UnitFileState", "—")),
                 ("Listen", f"UDP {port}" if port else "(missing config)")]
         if props.get("ActiveState") == "active":
@@ -250,15 +370,16 @@ def manage(name, action):
             certificate = certificate_summary(unit)
             if certificate:
                 rows.append(("TLS", certificate))
+        clients = online_clients(unit, props)
+        if clients is not None:
+            rows.insert(4, ("Online", f"{clients} client{'s' if clients != 1 else ''}"))
         print(rule(f"{LABELS[name]} listener"))
         for label, value in rows:
-            print(f"  {C.dim}{pad(label, 13)}{C.reset}{value}")
+            print(f"  {C.dim}{pad(label, 14)}{C.reset}{value}")
         return
-    if action == "logs":
-        # Legacy processes can log credentials at startup. Keep the journal local and interactive.
-        if not sys.stdout.isatty():
-            raise ValueError("Open an interactive terminal to view the service journal.")
-        subprocess.run(["journalctl", "-u", unit, "-n", "40", "-p", "warning", "--no-pager"], check=True)
+    if action in ("logs", "follow logs"):
+        # Logs are filtered and passwords redacted, so they are safe to show anywhere.
+        show_logs([name], follow=action == "follow logs")
         return
     if action in ("start", "stop", "restart"):
         hold = HOLD_DIR / f"{name}.stopped"
@@ -275,8 +396,8 @@ def manage(name, action):
         note = " (held until start, restart or reboot)" if action == "stop" else ""
         print(f"{mark} {LABELS[name]} listener {action}: {state}{note}")
         return
-    if not sys.stdin.isatty() or not sys.stdout.isatty():
-        raise ValueError("Passwords are managed in an interactive terminal.")
+    if not INTERACTIVE and not (sys.stdin.isatty() and sys.stdout.isatty()):
+        raise ValueError("Passwords are managed from the interactive menu: sudo litron-menu")
     original = path.read_bytes()
     config = json.loads(original)
     auth = config.get("auth", {})
@@ -284,19 +405,20 @@ def manage(name, action):
     if auth.get("mode") not in ("password", "passwords") or not isinstance(passwords, list) or not all(isinstance(p, str) for p in passwords):
         raise ValueError("This listener does not use a local password list.")
     if action == "list passwords":
+        print(rule(f"{LABELS[name]} passwords"))
         for index, password in enumerate(passwords, 1):
-            print(f"{index}. {password}")
+            print(f"  {key(index)} {C.bold}{password}{C.reset}")
         return
     if action == "add password":
         new_password = secrets.token_urlsafe(32)
         passwords.append(new_password)
         mutate_passwords(unit, path, original, config)
-        print(f"New {name} password: {new_password}")
+        print(f"{C.green}✔{C.reset} New {LABELS[name]} password: {C.bold}{new_password}{C.reset}")
     elif action == "revoke password":
         if len(passwords) < 2:
             raise ValueError("Add a replacement before revoking the last password.")
         for index, password in enumerate(passwords, 1):
-            print(f"{index}. …{password[-4:] if len(password) > 4 else '****'}")
+            print(f"  {key(index)} …{password[-4:] if len(password) > 4 else '****'}")
         selection = input("Password number to revoke (Enter cancels): ").strip()
         if not selection:
             return
@@ -306,7 +428,7 @@ def manage(name, action):
             return
         passwords.pop(int(selection) - 1)
         mutate_passwords(unit, path, original, config)
-        print("Password revoked.")
+        print(f"{C.green}✔{C.reset} Password revoked.")
 
 
 def watchdog():
@@ -343,7 +465,7 @@ def watchdog():
 
 
 def dispatch(name, action):
-    if action in ("status", "logs", "list passwords"):
+    if action in ("status", "logs", "follow logs", "list passwords"):
         manage(name, action)
         return
     with contextlib.ExitStack() as stack:
@@ -354,48 +476,74 @@ def dispatch(name, action):
         manage(name, action)
 
 
+INTERACTIVE = False
+
+
 def main():
+    global INTERACTIVE
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", nargs="?", choices=("status", "start", "stop", "restart", "logs", "watchdog"))
+    parser.add_argument("action", nargs="?", choices=("status", "start", "stop", "restart", "logs", "follow", "watchdog"))
     parser.add_argument("listener", nargs="?", choices=SERVICES)
     args = parser.parse_args()
     if sys.platform != "linux" or os.geteuid() != 0:
         raise ValueError("Run this on the VPS with sudo.")
     if args.action == "watchdog":
+        set_color(False)
         watchdog()
         return
     if args.action:
-        if args.listener:
+        if args.action in ("logs", "follow"):
+            show_logs([args.listener] if args.listener else list(SERVICES), follow=args.action == "follow")
+        elif args.listener:
             dispatch(args.listener, args.action)
         elif args.action == "status":
             dashboard()
         else:
             parser.error("Choose legacy or ios for this action.")
         return
+    # The menu is for people, so keep colours even over `ssh host litron-menu` (no TTY).
+    INTERACTIVE = True
+    set_color(True)
+    hint = not sys.stdout.isatty()
     while True:
         clear_screen()
         dashboard()
-        print(f"  {C.bold}1{C.reset} Android   {C.bold}2{C.reset} iPhone   {C.bold}r{C.reset} Refresh   {C.bold}0{C.reset} Exit")
-        choice = input(f"\n  {C.cyan}›{C.reset} ").strip().lower()
+        print(f"  {key(1)} Android listener      {key('l')} Live logs (both)")
+        print(f"  {key(2)} iPhone listener       {key('r')} Refresh")
+        print(f"  {pad('', 26)}{key(0)} Exit")
+        if hint:
+            print(f"\n  {C.dim}Tip: connect with  ssh -t root@<server> litron-menu  for a full-screen menu.{C.reset}")
+            hint = False
+        choice = input(f"\n  {C.magenta}❯{C.reset} ").strip().lower()
         if choice in ("0", "q", "exit"):
             return
+        if choice == "l":
+            print()
+            show_logs(list(SERVICES), follow=True)
+            pause()
+            continue
         name = {"1": "legacy", "2": "ios"}.get(choice)
         if name:
             listener_menu(name)
 
 
 def listener_menu(name):
-    groups = (("Service", ("1", "2", "3", "4", "5")), ("Passwords", ("6", "7", "8")))
+    left = ("1", "2", "3", "4", "5", "9")
+    right = ("6", "7", "8")
     while True:
         clear_screen()
         print(banner(f"{LABELS[name]} listener"))
+        print()
         manage(name, "status")
         print()
-        for title, keys in groups:
-            items = "   ".join(f"{C.bold}{key}{C.reset} {ACTIONS[key].capitalize()}" for key in keys)
-            print(f"  {C.dim}{pad(title, 10)}{C.reset}{items}")
-        print(f"  {C.dim}{pad('', 10)}{C.reset}{C.bold}0{C.reset} Back")
-        choice = input(f"\n  {C.cyan}›{C.reset} ").strip().lower()
+        print(f"  {C.dim}{pad('SERVICE', 26)}PASSWORDS{C.reset}")
+        for row in range(len(left)):
+            a = left[row]
+            cell = f"{key(a)} {ACTION_TITLES.get(ACTIONS[a], ACTIONS[a].capitalize())}"
+            b = right[row] if row < len(right) else None
+            other = f"{key(b)} {ACTIONS[b].capitalize()}" if b else (f"{key(0)} Back" if row == len(left) - 1 else "")
+            print(f"  {pad(cell, 26)}{other}")
+        choice = input(f"\n  {C.magenta}❯{C.reset} ").strip().lower()
         if choice in ("0", "b", ""):
             return
         action = ACTIONS.get(choice)
@@ -405,8 +553,9 @@ def listener_menu(name):
         try:
             dispatch(name, action)
         except (ValueError, OSError, subprocess.CalledProcessError) as error:
-            print(f"{C.red}✖ {error}{C.reset}", file=sys.stderr)
+            print(f"  {C.red}✖ {error}{C.reset}")
         pause()
+
 
 if __name__ == "__main__":
     try:

@@ -168,6 +168,7 @@ class CombinedTests(unittest.TestCase):
             return "vps"
         services = {"legacy": ("hysteria-server.service", config), "ios": ("litron-hysteria-ios.service", config)}
         buffer = io.StringIO()
+        menu.set_color(False)
         with patch.object(menu, "SERVICES", services), patch.object(menu, "output", output), \
                 patch.object(menu, "certificate_summary", return_value="vpn.example.org · valid until Feb 25 2027"), \
                 contextlib.redirect_stdout(buffer):
@@ -180,6 +181,29 @@ class CombinedTests(unittest.TestCase):
             self.assertIn(expected, text)
         self.assertEqual(menu.human_duration(90061), "1d 1h")
         self.assertEqual(menu.visible_len("\033[1mab\033[0m"), 2)
+
+    def test_logs_are_formatted_and_secrets_never_shown(self):
+        entry = lambda message: {"MESSAGE": message, "__REALTIME_TIMESTAMP": "1795794569000000"}
+        secret = "hunter2-secret"
+        self.assertIsNone(menu.format_log(entry(f"2026Z\033[36m [INFO] [config:{{Auth:{secret}}}] Server configuration loaded"), [secret]))
+        connected = menu.format_log(entry("2026-11-27T17:16:51Z\033[36m [INFO] [src:203.0.113.9:27606] \033[0mClient connected"), [])
+        self.assertIn("Client connected", connected)
+        self.assertIn("src=203.0.113.9:27606", connected)
+        self.assertIn("INFO", connected)
+        as_bytes = list(f"x [WARN] leaked {secret}".encode())
+        self.assertNotIn(secret, menu.format_log(entry(as_bytes), [secret]))
+        self.assertIn("SYS", menu.format_log(entry("Started litron-hysteria-ios.service"), []))
+
+    def test_logging_dropin_raises_level_and_filters_config_dump(self):
+        unit = self.root / "ios.service"
+        unit.write_text("[Service]\nExecStart=/usr/local/bin/hysteria --log-level warn -c %d/config.json server\n")
+        dropin = install.logging_dropin("ios.service")
+        self.assertIn("ExecStart=\nExecStart=/bin/bash -c", dropin)
+        self.assertIn("/usr/local/bin/hysteria --log-level info -c %d/config.json server", dropin)
+        self.assertIn('-v -e "Server configuration loaded"', dropin)
+        self.assertIn('exec "$$0" "$$@" > >(', dropin)
+        unit.write_text("[Service]\nExecStart=/usr/bin/other-daemon\n")
+        self.assertIsNone(install.logging_dropin("ios.service"))
 
 
 if __name__ == "__main__":

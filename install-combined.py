@@ -25,20 +25,24 @@ LOCK = Path("/run/lock/litron-hysteria-ios.lock")
 
 
 def _style(code):
-    return code if sys.stdout.isatty() and not os.environ.get("NO_COLOR") else ""
+    human = sys.stdout.isatty() or os.environ.get("SSH_CONNECTION") or os.environ.get("FORCE_COLOR")
+    return code if human and not os.environ.get("NO_COLOR") and os.environ.get("TERM") != "dumb" else ""
 
 
 BOLD, DIM, GREEN, CYAN, MAGENTA, RESET = (_style(c) for c in
-    ("\033[1m", "\033[2m", "\033[32m", "\033[36m", "\033[35m", "\033[0m"))
+    ("\033[1m", "\033[2m", "\033[92m", "\033[96m", "\033[95m", "\033[0m"))
 
 
 def print_banner(subtitle):
-    width = 58
-    lines = [f"{BOLD}{MAGENTA}L I T R O N{RESET}  {DIM}·{RESET}  {BOLD}{subtitle}{RESET}",
-             f"{DIM}Hysteria v1 listeners · Android + iPhone{RESET}"]
-    plain = [re.sub(r"\033\[[0-9;]*m", "", line) for line in lines]
+    # Same look as litron-menu: gradient wordmark in a 60-column box.
+    width = 60
+    shades = [_style("\033[1;38;5;%dm" % n) for n in (201, 165, 129, 99, 69, 45)]
+    mark = " ".join(shade + ch + RESET for shade, ch in zip(shades, "LITRON"))
+    lines = [f"{mark}   {DIM}│{RESET}  {BOLD}{subtitle}{RESET}",
+             f"{DIM}Hysteria v1 listeners  ·  Android + iPhone{RESET}"]
     print(f"{CYAN}╭{'─' * (width - 2)}╮{RESET}")
-    for line, bare in zip(lines, plain):
+    for line in lines:
+        bare = re.sub(r"\033\[[0-9;]*m", "", line)
         print(f"{CYAN}│{RESET} {line}{' ' * (width - 4 - len(bare))} {CYAN}│{RESET}")
     print(f"{CYAN}╰{'─' * (width - 2)}╯{RESET}")
 
@@ -375,11 +379,53 @@ def write_managed(path, content):
     return True
 
 
-def install_autorestart(units, watchdog):
+# Hysteria v1 logs its whole configuration, passwords included, in this startup line.
+SECRET_LOG_LINE = "Server configuration loaded"
+# v1 announces v2 releases at every start; it is noise for these listeners.
+NOISY_LOG_LINE = "New version available"
+
+
+def logging_dropin(unit):
+    """Run the listener at info level so connections are logged, without its config dump.
+
+    bash execs Hysteria in place, so systemd's MainPID stays the Hysteria process.
+    Hysteria logs to stdout; both stdout and stderr pass through the filter.
+    """
+    fragment = UNIT.parent / unit
+    try:
+        fragment = Path(checked("systemctl", "show", unit, "-p", "FragmentPath", "--value") or fragment)
+    except subprocess.CalledProcessError:
+        pass
+    try:
+        lines = [l for l in fragment.read_text().splitlines() if l.startswith("ExecStart=")]
+    except OSError:
+        return None
+    command = lines[-1][len("ExecStart="):].strip() if lines else ""
+    if not command or "hysteria" not in command.split()[0] or "'" in command:
+        return None  # an unfamiliar unit; leave its logging alone
+    if re.search(r"--log-level[= ]\S+", command):
+        command = re.sub(r"--log-level[= ]\S+", "--log-level info", command)
+    else:
+        first, _, rest = command.partition(" ")
+        command = f"{first} --log-level info {rest}".strip()
+    filters = " ".join(f'-e "{line}"' for line in (SECRET_LOG_LINE, NOISY_LOG_LINE))
+    script = f'exec "$$0" "$$@" > >(exec grep --line-buffered -v {filters}) 2>&1'
+    return ("# Managed by the Litron listener installer.\n"
+            "# Log connections (info level) but drop the startup line that contains passwords.\n"
+            "[Service]\nExecStart=\n"
+            f"ExecStart=/bin/bash -c '{script}' {command}\n")
+
+
+def install_autorestart(units, watchdog, ports=None):
     """Make systemd restart each listener whenever it exits, and optionally run a health watchdog."""
     changed = False
+    relog = []
     for unit in units:
         changed |= write_managed(UNIT.parent / f"{unit}.d" / "10-litron-autorestart.conf", AUTORESTART)
+        dropin = logging_dropin(unit)
+        if dropin and write_managed(UNIT.parent / f"{unit}.d" / "20-litron-logging.conf", dropin):
+            changed = True
+            relog.append(unit)
     if watchdog:
         changed |= write_managed(UNIT.parent / f"{WATCHDOG}.service", f"""# Managed by the Litron listener installer.
 [Unit]
@@ -403,6 +449,11 @@ WantedBy=timers.target
 """)
     if changed:
         checked("systemctl", "daemon-reload")
+    for unit in relog:
+        # The new log level takes effect on restart; this briefly drops that listener's sessions.
+        checked("systemctl", "try-restart", unit)
+        if ports and ports.get(unit):
+            wait_for_socket(ports[unit], unit)
     if watchdog:
         checked("systemctl", "enable", "--now", f"{WATCHDOG}.timer")
 
@@ -523,7 +574,13 @@ def main(combined=False):
     with LOCK.open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         install_locked()
-        install_autorestart([LEGACY, UNIT.name] if combined else [UNIT.name], watchdog=combined)
+        ports = {UNIT.name: args.port}
+        if combined:
+            try:
+                ports[LEGACY] = int(json.loads(ANDROID_CONFIG.read_text())["listen"].rsplit(":", 1)[1])
+            except (OSError, ValueError, KeyError, IndexError):
+                pass
+        install_autorestart([LEGACY, UNIT.name] if combined else [UNIT.name], watchdog=combined, ports=ports)
     print()
     done(f"Ready: {UNIT.name}. The hosting provider must allow inbound UDP {args.port}.")
     done("Auto-restart: systemd restarts a listener whenever it exits."
