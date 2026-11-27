@@ -24,6 +24,29 @@ ACME_DIR = Path("/etc/letsencrypt")
 LOCK = Path("/run/lock/litron-hysteria-ios.lock")
 
 
+def _style(code):
+    return code if sys.stdout.isatty() and not os.environ.get("NO_COLOR") else ""
+
+
+BOLD, DIM, GREEN, CYAN, MAGENTA, RESET = (_style(c) for c in
+    ("\033[1m", "\033[2m", "\033[32m", "\033[36m", "\033[35m", "\033[0m"))
+
+
+def print_banner(subtitle):
+    width = 58
+    lines = [f"{BOLD}{MAGENTA}L I T R O N{RESET}  {DIM}·{RESET}  {BOLD}{subtitle}{RESET}",
+             f"{DIM}Hysteria v1 listeners · Android + iPhone{RESET}"]
+    plain = [re.sub(r"\033\[[0-9;]*m", "", line) for line in lines]
+    print(f"{CYAN}╭{'─' * (width - 2)}╮{RESET}")
+    for line, bare in zip(lines, plain):
+        print(f"{CYAN}│{RESET} {line}{' ' * (width - 4 - len(bare))} {CYAN}│{RESET}")
+    print(f"{CYAN}╰{'─' * (width - 2)}╯{RESET}")
+
+
+def done(message):
+    print(f"{GREEN}✔{RESET} {message}")
+
+
 def checked(*args):
     return subprocess.check_output(args, text=True, stderr=subprocess.STDOUT).strip()
 
@@ -400,6 +423,7 @@ def main(combined=False):
         parser.description = "Install or adopt the legacy service, add iPhone support and install the listener manager."
         parser.add_argument("--legacy-config", type=Path, help="restore legacy service from this existing JSON on a fresh host")
     args = parser.parse_args()
+    print_banner("Combined Installer" if combined else "iPhone Listener Installer")
     os.environ["LC_ALL"] = "C"
     if os.geteuid() != 0 or sys.platform != "linux":
         raise ValueError("Run this on the Linux server as root.")
@@ -500,13 +524,14 @@ def main(combined=False):
         fcntl.flock(lock, fcntl.LOCK_EX)
         install_locked()
         install_autorestart([LEGACY, UNIT.name] if combined else [UNIT.name], watchdog=combined)
-    print(f"Ready: {UNIT.name}. The hosting provider must allow inbound UDP {args.port}.")
-    print("Auto-restart: systemd restarts a listener whenever it exits."
-          + (f" {WATCHDOG}.timer also restarts stopped or unbound listeners every minute." if combined else ""))
+    print()
+    done(f"Ready: {UNIT.name}. The hosting provider must allow inbound UDP {args.port}.")
+    done("Auto-restart: systemd restarts a listener whenever it exits."
+         + (f" {WATCHDOG}.timer also restarts stopped or unbound listeners every minute." if combined else ""))
     if combined:
-        print(f"Manage either listener: sudo {MENU}")
-    print(f"Litron Admin: UDP host {args.hostname}, UDP port {args.port}.")
-    print("Read the generated UDP password privately on the server:")
+        done(f"Manage either listener: {BOLD}sudo {MENU}{RESET}")
+    done(f"Litron Admin: UDP host {BOLD}{args.hostname}{RESET}, UDP port {BOLD}{args.port}{RESET}.")
+    print(f"\n{DIM}Read the generated UDP password privately on the server:{RESET}")
     print(f"""sudo python3 -c 'import json; print(json.load(open("{CONFIG}"))["auth"]["config"][0])'""")
 
 

@@ -156,6 +156,31 @@ class CombinedTests(unittest.TestCase):
             menu.manage("ios", "start")
             self.assertFalse((hold / "ios.stopped").exists())
 
+    def test_dashboard_and_status_render_without_colour(self):
+        config = self.root / "ios.json"
+        config.write_text('{"listen": ":8443"}')
+        def output(*args):
+            if args[0] == "systemctl" and args[1] == "show":
+                return ("LoadState=loaded\nActiveState=active\nUnitFileState=enabled\nMainPID=7\n"
+                        "ActiveEnterTimestampMonotonic=0\nNRestarts=2\nMemoryCurrent=1048576\nRestart=always")
+            if args[:2] == ("hostname", "-I"):
+                return "203.0.113.5 2001:db8::1"
+            return "vps"
+        services = {"legacy": ("hysteria-server.service", config), "ios": ("litron-hysteria-ios.service", config)}
+        buffer = io.StringIO()
+        with patch.object(menu, "SERVICES", services), patch.object(menu, "output", output), \
+                patch.object(menu, "certificate_summary", return_value="vpn.example.org · valid until Feb 25 2027"), \
+                contextlib.redirect_stdout(buffer):
+            menu.dashboard()
+            menu.manage("ios", "status")
+        text = buffer.getvalue()
+        self.assertNotIn("\033[", text)
+        for expected in ("L I T R O N", "203.0.113.5", "Android", "iPhone", "● running", "UDP 8443",
+                         "Auto-restart", "always", "1.0 MiB", "valid until"):
+            self.assertIn(expected, text)
+        self.assertEqual(menu.human_duration(90061), "1d 1h")
+        self.assertEqual(menu.visible_len("\033[1mab\033[0m"), 2)
+
 
 if __name__ == "__main__":
     unittest.main()
