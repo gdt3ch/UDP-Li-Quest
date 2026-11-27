@@ -211,14 +211,18 @@ class CombinedTests(unittest.TestCase):
     def test_port_range_redirects_to_legacy_and_can_be_turned_off(self):
         self.run_install("--legacy-config", str(self.source))
         rules = install.NFT_FILE.read_text()
-        self.assertIn("udp dport 10000-65000 redirect to :36712", rules)
+        self.assertIn('udp dport 10000-50000 redirect to :36712 comment "android"', rules)
+        self.assertIn('udp dport 50001-65000 redirect to :8443 comment "iphone"', rules)
         self.assertIn('iifname != "lo"', rules)
         self.assertIn("delete table inet litron_udp", rules, "reloading must replace, not duplicate, the rules")
         unit = (self.root / install.PORT_RANGE_UNIT).read_text()
         self.assertIn(f"ExecStart=/usr/sbin/nft -f {install.NFT_FILE}", unit)
         self.assertIn(("systemctl", "enable", install.PORT_RANGE_UNIT), self.calls)
+        self.run_install("--port-range", "off")
+        self.assertNotIn(":36712", install.NFT_FILE.read_text())
+        self.assertIn(":8443", install.NFT_FILE.read_text())
         with patch.object(install.subprocess, "run"):
-            self.run_install("--port-range", "off")
+            self.run_install("--port-range", "off", "--ios-port-range", "off")
         self.assertFalse(install.NFT_FILE.exists())
         self.assertFalse((self.root / install.PORT_RANGE_UNIT).exists())
 
@@ -234,6 +238,15 @@ class CombinedTests(unittest.TestCase):
             install.configure_port_range("10000-65000", 36712, 8443, check=True)
         with self.assertRaisesRegex(ValueError, "iPhone port"):
             install.configure_port_range("1024-9000", 36712, 8443, check=True)
+        self.ss_output = ""
+        with self.assertRaisesRegex(ValueError, "must not overlap"):
+            install.configure_port_range("10000-50000", 36712, 8443, True, "45000-60000")
+        with self.assertRaisesRegex(ValueError, "Android port"):
+            install.configure_port_range("off", 36712, 8443, True, "30000-40000")
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            install.configure_port_range("30000-40000", 36712, 8443, True, "off")
+        self.assertIn("hops across UDP 20000-50000", out.getvalue())
 
     def test_obfs_applies_to_legacy_only_and_rolls_back(self):
         self.run_install("--legacy-config", str(self.source))

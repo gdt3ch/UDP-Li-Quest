@@ -182,11 +182,15 @@ def certificate_summary(unit):
     return None
 
 
-def port_range_summary():
+def port_range_summary(name):
+    label = {"legacy": "android", "ios": "iphone"}[name]
     try:
-        match = re.search(r"udp dport (\d+)-(\d+) redirect to :(\d+)", NFT_FILE.read_text())
+        text = NFT_FILE.read_text()
     except OSError:
-        match = None
+        text = ""
+    match = re.search(r'udp dport (\d+)-(\d+) redirect to :(\d+) comment "' + label + '"', text)
+    if not match and label == "android":  # files written before ranges were labelled
+        match = re.search(r"udp dport (\d+)-(\d+) redirect to :(\d+)$", text, re.M)
     if not match:
         return f"{C.dim}off (only the listen port){C.reset}"
     state = unit_properties(PORT_RANGE_UNIT, "ActiveState").get("ActiveState")
@@ -381,8 +385,8 @@ def manage(name, action):
                 rows.append(("Memory", f"{int(memory) / 1048576:.1f} MiB"))
         rows.append(("Restarts", props.get("NRestarts", "—")))
         rows.append(("Auto-restart", props.get("Restart", "—")))
+        rows.append(("Port range", port_range_summary(name)))
         if name == "legacy":
-            rows.append(("Port range", port_range_summary()))
             try:
                 obfs = "set" if json.loads(path.read_text()).get("obfs") else "none"
             except (OSError, ValueError):

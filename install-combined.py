@@ -27,7 +27,10 @@ LOCK = Path("/run/lock/litron-hysteria-ios.lock")
 PORT_RANGE_UNIT = "litron-udp-port-range.service"
 NFT_TABLE = "litron_udp"
 NFT_FILE = Path("/etc/litron/udp-port-range.nft")
-DEFAULT_PORT_RANGE = "10000-65000"
+DEFAULT_PORT_RANGE = "10000-50000"
+DEFAULT_IOS_PORT_RANGE = "50001-65000"
+# The Android app always hops across this range (UDPTunnel.java).
+ANDROID_HOP_RANGE = (20000, 50000)
 
 
 def _style(code):
@@ -484,17 +487,21 @@ def parse_port_range(text):
     return first, last
 
 
-def port_range_rules(first, last, target):
+def port_range_rules(ranges):
+    """ranges: [(label, first, last, target)] -> nftables file content."""
+    lines = "\n".join(f"\t\tiifname != \"lo\" udp dport {first}-{last} redirect to :{target} comment \"{label}\""
+                      for label, first, last, target in ranges)
+    summary = "\n".join(f"#   {label}: UDP {first}-{last} -> {target}" for label, first, last, target in ranges)
     return f"""# Managed by the Litron listener installer.
-# Android "UDP Custom" clients connect to any port in {first}-{last}; redirect them to the
-# legacy listener on {target}. Only new flows are redirected, so replies to the server's own
-# outbound UDP traffic are unaffected.
+# Clients may connect to any port in a listener's range; it is redirected to that listener.
+{summary}
+# Only new flows are redirected, so replies to the server's own outbound UDP are unaffected.
 table inet {NFT_TABLE}
 delete table inet {NFT_TABLE}
 table inet {NFT_TABLE} {{
 	chain prerouting {{
 		type nat hook prerouting priority dstnat; policy accept;
-		iifname != "lo" udp dport {first}-{last} redirect to :{target}
+{lines}
 	}}
 }}
 """
@@ -516,42 +523,56 @@ def other_udp_listeners(first, last, allowed):
     return sorted(busy)
 
 
-def configure_port_range(spec, legacy_port, ios_port, check):
-    """Install, update or remove the Android port-range redirect."""
+def configure_port_range(spec, legacy_port, ios_port, check, ios_spec="off"):
+    """Install, update or remove the per-listener UDP port-range redirects."""
     unit_path = UNIT.parent / PORT_RANGE_UNIT
-    selected = parse_port_range(spec)
-    if selected is None:
+    ranges = []
+    android = parse_port_range(spec)
+    iphone = parse_port_range(ios_spec)
+    if android:
+        if android[0] <= ios_port <= android[1]:
+            raise ValueError(f"The iPhone port {ios_port} must stay outside the Android range {android[0]}-{android[1]}.")
+        if not (android[0] <= ANDROID_HOP_RANGE[0] and ANDROID_HOP_RANGE[1] <= android[1]):
+            print(f"Note: the Android app hops across UDP {ANDROID_HOP_RANGE[0]}-{ANDROID_HOP_RANGE[1]}; "
+                  "ports outside --port-range will not reach the Android listener.")
+        ranges.append(("android", android[0], android[1], legacy_port))
+    if iphone:
+        if android and not (iphone[1] < android[0] or android[1] < iphone[0]):
+            raise ValueError("The Android and iPhone port ranges must not overlap.")
+        if iphone[0] <= legacy_port <= iphone[1]:
+            raise ValueError(f"The Android port {legacy_port} must stay outside the iPhone range.")
+        ranges.append(("iphone", iphone[0], iphone[1], ios_port))
+    if not ranges:
         if unit_path.exists() and not check:
             subprocess.run(["systemctl", "disable", "--now", PORT_RANGE_UNIT], capture_output=True)
             unit_path.unlink(missing_ok=True)
             NFT_FILE.unlink(missing_ok=True)
             checked("systemctl", "daemon-reload")
-            done("Removed the Android UDP port-range redirect.")
+            done("Removed the UDP port-range redirects.")
         return None
-    first, last = selected
-    if first <= ios_port <= last:
-        raise ValueError(f"The iPhone port {ios_port} must stay outside the port range {first}-{last}.")
-    busy = other_udp_listeners(first, last, {legacy_port})
-    if busy:
-        raise ValueError(f"UDP ports {', '.join(map(str, busy))} are in use inside {first}-{last}; "
-                         "choose another --port-range or --port-range off.")
+    for _, first, last, _ in ranges:
+        busy = other_udp_listeners(first, last, {legacy_port, ios_port})
+        if busy:
+            raise ValueError(f"UDP ports {', '.join(map(str, busy))} are in use inside {first}-{last}; "
+                             "choose other ranges or turn the range off.")
     nft = shutil.which("nft")
     if not nft:
         if check:
-            print("Would install nftables for the Android port-range redirect.")
-            return selected
+            print("Would install nftables for the port-range redirects.")
+            return ranges
         if not shutil.which("apt-get"):
             raise ValueError("Install nftables (the nft command) for the port-range redirect.")
         subprocess.run(["apt-get", "install", "-y", "nftables"], check=True)
         nft = shutil.which("nft") or "/usr/sbin/nft"
-    rules = port_range_rules(first, last, legacy_port)
+    names = {"android": "Android", "iphone": "iPhone"}
     if check:
-        print(f"Would redirect UDP {first}-{last} to the Android listener on {legacy_port}.")
-        return selected
-    changed = write_managed(NFT_FILE, rules)
+        for label, first, last, target in ranges:
+            print(f"Would redirect UDP {first}-{last} to the {names[label]} listener on {target}.")
+        return ranges
+    changed = write_managed(NFT_FILE, port_range_rules(ranges))
     changed |= write_managed(unit_path, f"""# Managed by the Litron listener installer.
 [Unit]
-Description=Redirect Android UDP ports {first}-{last} to the legacy Hysteria listener
+Description=Redirect UDP port ranges to the Litron Hysteria listeners
 After=network-pre.target nftables.service
 Wants=network-pre.target
 
@@ -571,8 +592,9 @@ WantedBy=multi-user.target
     else:
         checked("systemctl", "enable", "--now", PORT_RANGE_UNIT)
     checked(nft, "list", "table", "inet", NFT_TABLE)
-    done(f"Android clients may use any UDP port {first}-{last} (redirected to {legacy_port}).")
-    return selected
+    for label, first, last, target in ranges:
+        done(f"{names[label]} clients may use any UDP port {first}-{last} (redirected to {target}).")
+    return ranges
 
 
 def apply_legacy_obfs(value, check):
@@ -687,6 +709,8 @@ def main(combined=False):
         parser.add_argument("--legacy-config", type=Path, help="restore legacy service from this existing JSON on a fresh host")
         parser.add_argument("--port-range", default=DEFAULT_PORT_RANGE,
                             help=f"UDP ports redirected to the Android listener (default {DEFAULT_PORT_RANGE}; 'off' disables)")
+        parser.add_argument("--ios-port-range", default=DEFAULT_IOS_PORT_RANGE,
+                            help=f"UDP ports redirected to the iPhone listener (default {DEFAULT_IOS_PORT_RANGE}; 'off' disables)")
         parser.add_argument("--obfs", help="set the Android listener's obfs password ('none' removes it)")
         parser.add_argument("--uninstall", action="store_true", help="remove the iPhone listener and everything this installer added")
         parser.add_argument("--remove-legacy", action="store_true", help="with --uninstall, also remove an Android service this installer created")
@@ -699,11 +723,14 @@ def main(combined=False):
     if getattr(args, "remove_legacy", False):
         raise ValueError("--remove-legacy only applies with --uninstall.")
     port_range = parse_port_range(args.port_range) if combined else None
+    if combined:
+        parse_port_range(args.ios_port_range)
     os.environ["LC_ALL"] = "C"
     if os.geteuid() != 0 or sys.platform != "linux":
         raise ValueError("Run this on the Linux server as root.")
-    if not (1024 <= args.port <= 65535) or 10000 <= args.port <= 65000 and (not combined or port_range):
-        raise ValueError("Choose an unprivileged port outside the Android redirection range 10000-65000 (e.g. 8443).")
+    android_range = port_range or ((10000, 65000) if not combined else None)
+    if not (1024 <= args.port <= 65535) or android_range and android_range[0] <= args.port <= android_range[1]:
+        raise ValueError("Choose an unprivileged iPhone port outside the Android redirection range (e.g. 8443).")
     if not args.hostname and sys.stdin.isatty():
         args.hostname = input("iPhone VPN DNS hostname: ").strip()
     if args.hostname:
@@ -798,7 +825,7 @@ def main(combined=False):
             apply_legacy_obfs(args.obfs, True)
             legacy_port = listener_port_of(original)
             if legacy_port:
-                configure_port_range(args.port_range, legacy_port, args.port, True)
+                configure_port_range(args.port_range, legacy_port, args.port, True, args.ios_port_range)
         return
     with LOCK.open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
@@ -813,7 +840,7 @@ def main(combined=False):
         if combined:
             apply_legacy_obfs(args.obfs, False)
             if LEGACY in ports:
-                configure_port_range(args.port_range, ports[LEGACY], args.port, False)
+                configure_port_range(args.port_range, ports[LEGACY], args.port, False, args.ios_port_range)
     print()
     done(f"Ready: {UNIT.name}. The hosting provider must allow inbound UDP {args.port}.")
     done("Auto-restart: systemd restarts a listener whenever it exits."
