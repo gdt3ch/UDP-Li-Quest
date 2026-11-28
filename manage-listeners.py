@@ -230,6 +230,10 @@ def host_summary():
                                    f"   {C.dim}·{C.reset}   {time.strftime('%Y-%m-%d %H:%M %Z')}"))
     except OSError:
         pass
+    gateway = unit_properties("litron-udpgw.service", "LoadState", "ActiveState")
+    if gateway.get("LoadState") == "loaded":
+        rows.append(("UDP gw", f"{C.green}● on{C.reset}  {C.dim}·  127.0.0.1:7300{C.reset}" if gateway.get("ActiveState") == "active"
+                     else f"{C.red}○ {gateway.get('ActiveState', 'off')}{C.reset}"))
     timer = unit_properties(f"{WATCHDOG}.timer", "ActiveState").get("ActiveState")
     rows.append(("Watchdog", f"{C.green}● on{C.reset}  {C.dim}·  checks every minute{C.reset}" if timer == "active"
                  else f"{C.yellow}○ off{C.reset}"))

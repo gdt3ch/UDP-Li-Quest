@@ -28,6 +28,13 @@ PORT_RANGE_UNIT = "litron-udp-port-range.service"
 NFT_TABLE = "litron_udp"
 NFT_FILE = Path("/etc/litron/udp-port-range.nft")
 DEFAULT_PORT_RANGE = "10000-65000"
+# badvpn-udpgw: the Android app (and SSH clients) carry UDP to 127.0.0.1:7300 through the
+# tunnel; the server-side gateway sends it on as real UDP. Pinned to the final upstream release.
+UDPGW_BINARY = Path("/usr/local/bin/badvpn-udpgw")
+UDPGW_UNIT = "litron-udpgw.service"
+UDPGW_LISTEN = "127.0.0.1:7300"
+UDPGW_COMMIT = "752c6b492bc6866e8af8313a6e348d5e0370fe1f"  # badvpn 1.999.130
+UDPGW_SHA256 = "c57d3ca83400dafffe95cd12ebe2238ea3950a4d24e2cf905179db6746548ac1"
 # Off by default: iPhone builds 7+ send obfs and share the legacy listener and its range.
 DEFAULT_IOS_PORT_RANGE = "off"
 # The Android app always hops across this range (UDPTunnel.java).
@@ -491,6 +498,88 @@ def remove_ios_listener():
     done(f"Removed the separate iPhone listener ({UNIT.name}); iPhone builds 7+ use the shared listener.")
 
 
+def build_udpgw():
+    """Build only udpgw from the pinned, checksum-verified badvpn release."""
+    if not shutil.which("apt-get"):
+        raise ValueError("Install badvpn-udpgw manually at /usr/local/bin/badvpn-udpgw (no apt-get found).")
+    missing = [pkg for pkg, tool in (("cmake", "cmake"), ("build-essential", "gcc")) if not shutil.which(tool)]
+    if missing:
+        subprocess.run(["apt-get", "install", "-y", *missing], check=True)
+    url = f"https://github.com/ambrop72/badvpn/archive/{UDPGW_COMMIT}.tar.gz"
+    with tempfile.TemporaryDirectory() as work:
+        archive = Path(work) / "badvpn.tar.gz"
+        digest = hashlib.sha256()
+        with urllib.request.urlopen(url, timeout=60) as response, archive.open("wb") as out:
+            for chunk in iter(lambda: response.read(1024 * 1024), b""):
+                out.write(chunk)
+                digest.update(chunk)
+        if digest.hexdigest() != UDPGW_SHA256:
+            raise ValueError("Downloaded badvpn source failed its pinned checksum.")
+        subprocess.run(["tar", "-xzf", str(archive), "-C", work], check=True)
+        source = Path(work) / f"badvpn-{UDPGW_COMMIT}"
+        build = Path(work) / "build"
+        build.mkdir()
+        subprocess.run(["cmake", str(source), "-DBUILD_NOTHING_BY_DEFAULT=1", "-DBUILD_UDPGW=1",
+                        "-DCMAKE_BUILD_TYPE=Release"], cwd=build, check=True, stdout=subprocess.DEVNULL)
+        subprocess.run(["make", f"-j{os.cpu_count() or 1}"], cwd=build, check=True, stdout=subprocess.DEVNULL)
+        shutil.copy2(build / "udpgw" / "badvpn-udpgw", UDPGW_BINARY)
+        UDPGW_BINARY.chmod(0o755)
+
+
+def configure_udpgw(mode, check):
+    """Run (or remove) the UDP gateway that clients reach at 127.0.0.1:7300 through the tunnel."""
+    unit_path = UNIT.parent / UDPGW_UNIT
+    if mode == "off":
+        if unit_path.exists() and not check:
+            subprocess.run(["systemctl", "disable", "--now", UDPGW_UNIT], capture_output=True)
+            unit_path.unlink(missing_ok=True)
+            checked("systemctl", "daemon-reload")
+            done("Removed the UDP gateway.")
+        return
+    host, port = UDPGW_LISTEN.rsplit(":", 1)
+    busy = checked("ss", "-H", "-ltnp", f"sport = :{port}")
+    if busy and "badvpn-udpgw" not in busy:
+        raise ValueError(f"TCP {UDPGW_LISTEN} is already in use by another program; pass --udpgw off.")
+    if check:
+        print(("Would build badvpn-udpgw and run" if not UDPGW_BINARY.exists() else "Would run")
+              + f" the UDP gateway on {UDPGW_LISTEN}.")
+        return
+    if not UDPGW_BINARY.exists():
+        build_udpgw()
+    changed = write_managed(unit_path, f"""# Managed by the Litron listener installer.
+[Unit]
+Description=Litron UDP gateway (badvpn-udpgw) for UDP carried through the tunnel
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+DynamicUser=yes
+ExecStart={UDPGW_BINARY} --listen-addr {UDPGW_LISTEN} --max-clients 1000 --max-connections-for-client 64 --loglevel warning
+Restart=always
+RestartSec=3
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+
+[Install]
+WantedBy=multi-user.target
+""")
+    if changed:
+        checked("systemctl", "daemon-reload")
+        checked("systemctl", "enable", UDPGW_UNIT)
+        checked("systemctl", "restart", UDPGW_UNIT)
+    else:
+        checked("systemctl", "enable", "--now", UDPGW_UNIT)
+    for _ in range(20):
+        if f":{port}" in checked("ss", "-H", "-ltn", f"sport = :{port}"):
+            break
+        time.sleep(0.25)
+    else:
+        raise ValueError(f"The UDP gateway did not start on {UDPGW_LISTEN}. Check journalctl -u {UDPGW_UNIT}")
+    done(f"UDP gateway running on {UDPGW_LISTEN} (UDP from Android and SSH clients).")
+
+
 def shared_only(args, original):
     """--ios-listener off: one legacy listener and one port range serve both apps."""
     legacy_port = listener_port_of(original)
@@ -500,6 +589,7 @@ def shared_only(args, original):
         apply_legacy_obfs(args.obfs, True)
         if legacy_port:
             configure_port_range(args.port_range, legacy_port, 0, True, "off", shared=True)
+        configure_udpgw(args.udpgw, True)
         return
     with LOCK.open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
@@ -509,6 +599,7 @@ def shared_only(args, original):
         apply_legacy_obfs(args.obfs, False)
         if legacy_port:
             configure_port_range(args.port_range, legacy_port, 0, False, "off", shared=True)
+        configure_udpgw(args.udpgw, False)
     print()
     done(f"One listener ({LEGACY}, UDP {legacy_port}) serves Android and iPhone.")
     done(f"Manage it: {BOLD}sudo {MENU}{RESET}")
@@ -692,7 +783,7 @@ def uninstall(args):
     if args.remove_legacy and not ours:
         raise ValueError(f"{LEGACY} was not created by this installer; remove it with its own uninstaller.")
     plan = [f"iPhone listener ({UNIT.name}) and {CONFIG.parent}",
-            f"watchdog ({WATCHDOG}.timer), port-range redirect ({PORT_RANGE_UNIT})",
+            f"watchdog ({WATCHDOG}.timer), port-range redirect ({PORT_RANGE_UNIT}), UDP gateway ({UDPGW_UNIT})",
             f"listener drop-ins, renewal hooks and {MENU}"]
     if args.remove_legacy:
         plan.append(f"Android listener ({LEGACY}); {ANDROID_CONFIG} is kept")
@@ -707,12 +798,13 @@ def uninstall(args):
             return
     with LOCK.open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
-        units = [UNIT.name, f"{WATCHDOG}.timer", f"{WATCHDOG}.service", PORT_RANGE_UNIT]
+        units = [UNIT.name, f"{WATCHDOG}.timer", f"{WATCHDOG}.service", PORT_RANGE_UNIT, UDPGW_UNIT]
         if args.remove_legacy:
             units.append(LEGACY)
         for unit in units:
             subprocess.run(["systemctl", "disable", "--now", unit], capture_output=True)
-        for name in (UNIT.name, f"{WATCHDOG}.timer", f"{WATCHDOG}.service", PORT_RANGE_UNIT):
+        UDPGW_BINARY.unlink(missing_ok=True)
+        for name in (UNIT.name, f"{WATCHDOG}.timer", f"{WATCHDOG}.service", PORT_RANGE_UNIT, UDPGW_UNIT):
             (UNIT.parent / name).unlink(missing_ok=True)
         if args.remove_legacy:
             legacy_unit.unlink(missing_ok=True)
@@ -763,6 +855,8 @@ def main(combined=False):
         parser.add_argument("--ios-listener", choices=("on", "off"),
                             help="'off' removes the separate iPhone listener so both apps share the legacy one "
                                  "(remembered for later runs; 'on' restores it)")
+        parser.add_argument("--udpgw", choices=("on", "off"), default="on",
+                            help=f"run badvpn-udpgw on {UDPGW_LISTEN} for UDP carried through the tunnel (default on)")
         parser.add_argument("--obfs", help="set the Android listener's obfs password ('none' removes it)")
         parser.add_argument("--uninstall", action="store_true", help="remove the iPhone listener and everything this installer added")
         parser.add_argument("--remove-legacy", action="store_true", help="with --uninstall, also remove an Android service this installer created")
@@ -889,6 +983,7 @@ def main(combined=False):
             legacy_port = listener_port_of(original)
             if legacy_port:
                 configure_port_range(args.port_range, legacy_port, args.port, True, args.ios_port_range)
+            configure_udpgw(args.udpgw, True)
         return
     with LOCK.open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
@@ -904,6 +999,7 @@ def main(combined=False):
             apply_legacy_obfs(args.obfs, False)
             if LEGACY in ports:
                 configure_port_range(args.port_range, ports[LEGACY], args.port, False, args.ios_port_range)
+            configure_udpgw(args.udpgw, False)
     print()
     done(f"Ready: {UNIT.name}. The hosting provider must allow inbound UDP {args.port}.")
     done("Auto-restart: systemd restarts a listener whenever it exits."

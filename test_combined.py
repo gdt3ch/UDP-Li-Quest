@@ -29,7 +29,7 @@ class CombinedTests(unittest.TestCase):
         self.root = Path(self.stack.enter_context(tempfile.TemporaryDirectory()))
         for key, name in {"CONFIG": "ios/config.json", "UNIT": "ios.service", "ANDROID_CONFIG": "legacy/config.json",
                           "LOCK": "ios.lock", "MENU": "bin/litron-menu", "NFT_FILE": "litron/udp-port-range.nft",
-                          "ACME_DIR": "le"}.items():
+                          "ACME_DIR": "le", "UDPGW_BINARY": "bin/badvpn-udpgw"}.items():
             self.stack.enter_context(patch.object(install, key, self.root / name))
         self.source = self.root / "backup.json"
         self.source.write_text(json.dumps({"listen": ":36712", "cert": "chain", "key": "key", "auth":
@@ -47,6 +47,7 @@ class CombinedTests(unittest.TestCase):
         self.stack.enter_context(patch.object(install, "checked", self.checked))
         self.stack.enter_context(patch.object(install.shutil, "which", lambda name: f"/usr/sbin/{name}"))
         self.ss_output = "pid=317,fd=4"
+        self.stack.enter_context(patch.object(install, "build_udpgw", lambda: install.UDPGW_BINARY.touch()))
         self.stack.enter_context(contextlib.redirect_stdout(io.StringIO()))
 
     def checked(self, *args):
@@ -61,6 +62,8 @@ class CombinedTests(unittest.TestCase):
             return "317"
         if args[0] == "ss" and (("ss", "-H", "-lunp") == args[:3]):
             return self.ss_output
+        if args[:3] in (("ss", "-H", "-ltn"), ("ss", "-H", "-ltnp")):
+            return 'LISTEN 0 4096 127.0.0.1:7300 0.0.0.0:* users:(("badvpn-udpgw",pid=9,fd=3))'
         return ""
 
     def run_install(self, *args):
@@ -318,6 +321,28 @@ class CombinedTests(unittest.TestCase):
         with patch.object(menu, "output", output):
             self.assertEqual(menu.active_listeners(), ["legacy"])
             self.assertEqual(menu.display_name("legacy"), "Shared")
+
+    def test_udp_gateway_runs_on_localhost_and_can_be_turned_off(self):
+        self.run_install("--legacy-config", str(self.source))
+        unit = (self.root / install.UDPGW_UNIT).read_text()
+        self.assertIn("--listen-addr 127.0.0.1:7300", unit)
+        self.assertIn("DynamicUser=yes", unit)
+        self.assertIn("Restart=always", unit)
+        self.assertTrue(install.UDPGW_BINARY.exists())
+        self.assertIn(("systemctl", "enable", install.UDPGW_UNIT), self.calls)
+        with patch.object(install.subprocess, "run"):
+            self.run_install("--udpgw", "off")
+        self.assertFalse((self.root / install.UDPGW_UNIT).exists())
+
+    def test_udp_gateway_refuses_a_port_owned_by_something_else(self):
+        original = self.checked
+        def busy(*args):
+            if args[:3] == ("ss", "-H", "-ltnp"):
+                return 'LISTEN 0 128 127.0.0.1:7300 0.0.0.0:* users:(("other",pid=5,fd=3))'
+            return original(*args)
+        with patch.object(install, "checked", busy):
+            with self.assertRaisesRegex(ValueError, "already in use"):
+                install.configure_udpgw("on", check=True)
 
 
 if __name__ == "__main__":
